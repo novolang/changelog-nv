@@ -1,12 +1,5 @@
 // clogbump_tests.nv — the rule below 1.0 that changes the answer.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: changelog-nv.<module>.<fn>`.
-//
-// THE ASSERTION THIS SUITE EXISTS FOR: the same breaking commit takes
-// `1.4.2` to `2.0.0` and `0.4.2` to `0.5.0`. A function that derived a
-// bump from commits alone would get every pre-1.0 package on a registry
-// wrong, which is most of them.
 
 use std.test
 use std.list

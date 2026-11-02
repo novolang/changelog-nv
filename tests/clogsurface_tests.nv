@@ -1,0 +1,701 @@
+
+// clogsurface_tests.nv — the surface a caller builds by hand.
+//
+// A SUPPLEMENTARY SUITE, and the stem says so: the four suites beside
+// this one — `clogbump_tests`, `clogcheck_tests`, `clogconv_tests` and
+// `clogdoc_tests` — are the oracle and are not edited.
+//
+// WHY IT EXISTS.  A published release of this package is measured at
+// every line under `src/` covered or excused, and the oracle reaches
+// every line a document or a commit range reaches.  What is left is
+// the surface a CALLER reaches: a finding, an error, an entry, a
+// release, a section and a map are values this package exports, and a
+// caller that builds one — an editor putting a squiggle at a line it
+// already knows, a release script reporting which rule moved a
+// version, a tool rendering a release it assembled itself — asks for a
+// sentence, a place and a fallback from a value no parser produced.
+// Several of the arms this suite is the only caller of would survive
+// deletion against the oracle alone, which is the reason for the suite
+// rather than a reason to delete the arms: they are what a caller
+// reading the interface is promised.
+//
+// THE SHAPES IT PINS, none of them writer-reachable here.  A heading
+// with a closing run of `#`s, with trailing spaces, separated by an en
+// dash, or with a `[` that is never closed; a file that ends without a
+// newline; a definition with an angle-bracketed destination; a subject
+// that ends in a carriage return and a message whose last paragraph is
+// not a trailer; a document that ends at the bullet it is adding to.
+// Each is a shape another producer of changelogs writes every day and
+// this tree does not, which is exactly the set of shapes a parser and
+// a splice are wrong about — and the last of them found a bullet
+// merged into the line above it.
+
+use std.list
+use std.str
+use std.test
+use semver
+use civil
+use clogbump
+use clogcheck
+use clogconv
+use clogdoc
+use clogdoc.{ ClogEntry, ClogRelease, ClogSection }
+use clogerr
+use clogrender
+
+// A version, or a version that will fail loudly.
+fn v(text: Str) -> semver.Version
+    semver.parse(text) ?? Version { major: 0, minor: 0, patch: 0, pre: "", build: "" }
+
+// Every finding this package publishes, built rather than provoked.
+//
+// The list is the interface: a caller may hold any of the seventeen and
+// ask it for a severity, a sentence and a place.  One of them is
+// written `ClogIssue.` because `clogerr.ClogError` declares a variant
+// of the same name (E2031).
+fn every_finding() -> [clogcheck.ClogIssue]
+    [ClogNoTitle(0),
+     ClogNoUnreleased(0),
+     ClogUnknownKind(4, "Performance"),
+     ClogEmptySection(5, "Added"),
+     ClogDuplicateKind(6, "Added"),
+     ClogSectionOrder(7, "Fixed"),
+     ClogNoDate(8, "1.2.3"),
+     ClogBadDate(9, "soon"),
+     ClogBadVersion(10, "1.2.x"),
+     ClogDuplicateVersion(11, "1.2.3"),
+     ClogVersionOrder(12, "1.2.3", "2.0.0"),
+     ClogIssue.ClogVersionNotNewer(13, "1.0.0", "1.2.3"),
+     ClogDateOrder(14, "1.2.3"),
+     ClogDanglingLink(15, "1.2.3"),
+     ClogUnusedLink(16, "1.9.9"),
+     ClogEmptyEntry(17),
+     ClogEmptyRelease(18, "1.2.3")]
+
+// Every error this package publishes, for the same reason.
+fn every_error() -> [clogerr.ClogError]
+    [ClogError.ClogNotMarkdown(5, "no markdown here"),
+     ClogError.ClogTooDeep(7, 64),
+     ClogError.ClogNothingToPromote,
+     ClogError.ClogUnreleasedEmpty,
+     ClogError.ClogVersionNotNewer("1.0.0", "2.0.0"),
+     ClogError.ClogEmptyEntryText]
+
+// One file with as many faults as one file can carry, and every one of
+// them at a line a person reading the file would point at: a second
+// `## [2.0.0]`, a `### Added` under a `### Fixed` and a second one
+// under that, a bare bullet, a `### Performance`, a release with no
+// date, one whose date is not a date, a `1.4.0` dated after the last
+// release above it that carries a date at all — which puts the fault on
+// that release's own line rather than on this one — two with no notes
+// and one whose version is not a version, plus a definition nothing
+// refers to and six link references nothing defines.
+fn every_fault() -> Str
+    let lines = ["# Changelog",
+                 "",
+                 "## [Unreleased]",
+                 "",
+                 "### Added",
+                 "",
+                 "- a pending thing",
+                 "",
+                 "## [2.0.0] - 2026-03-01",
+                 "",
+                 "### Fixed",
+                 "",
+                 "- an old thing",
+                 "",
+                 "### Added",
+                 "",
+                 "-",
+                 "",
+                 "## [2.0.0] - 2026-01-01",
+                 "",
+                 "### Added",
+                 "",
+                 "### Added",
+                 "",
+                 "- a thing",
+                 "",
+                 "### Performance",
+                 "",
+                 "- eh",
+                 "",
+                 "## [1.6.0]",
+                 "",
+                 "### Fixed",
+                 "",
+                 "- fixes [issue]",
+                 "",
+                 "## [1.5.0] - bad-date",
+                 "",
+                 "- no kind heading above me",
+                 "",
+                 "## [1.4.0] - 2026-02-01",
+                 "",
+                 "## 1.2.x - 2026-01-01",
+                 "",
+                 "### Added",
+                 "",
+                 "- a thing",
+                 "",
+                 "[9.9.9]: https://example.invalid/unused",
+                 "[issue]: https://example.invalid/42",
+                 ""]
+    str.join(lines, "\n")
+
+// Two documents that differ in one thing: which of two releases carries
+// the later date.  Both are in the standard's version order, so the date
+// rule is the only one that can speak about either of them.
+fn newest_first() -> clogdoc.ClogDoc
+    clogdoc.parse(str.join([
+        "# Changelog",
+        "",
+        "## [Unreleased]",
+        "",
+        "### Added",
+        "",
+        "- a pending thing",
+        "",
+        "## [1.2.0] - 2026-08-01",
+        "",
+        "### Added",
+        "",
+        "- a thing",
+        "",
+        "## [1.1.0] - 2026-07-01",
+        "",
+        "### Added",
+        "",
+        "- an older thing",
+        "",
+        "[Unreleased]: https://example.invalid/compare/v1.2.0...HEAD",
+        "[1.2.0]: https://example.invalid/releases/v1.2.0",
+        "[1.1.0]: https://example.invalid/releases/v1.1.0",
+        ""],
+        "\n"))!
+
+// The same file with the two dates the other way round: `1.2.0` is dated
+// a month before the `1.1.0` below it, which is the fault.
+fn back_dated() -> clogdoc.ClogDoc
+    clogdoc.parse(str.join([
+        "# Changelog",
+        "",
+        "## [Unreleased]",
+        "",
+        "### Added",
+        "",
+        "- a pending thing",
+        "",
+        "## [1.2.0] - 2026-07-01",
+        "",
+        "### Added",
+        "",
+        "- a thing",
+        "",
+        "## [1.1.0] - 2026-08-01",
+        "",
+        "### Added",
+        "",
+        "- an older thing",
+        "",
+        "[Unreleased]: https://example.invalid/compare/v1.2.0...HEAD",
+        "[1.2.0]: https://example.invalid/releases/v1.2.0",
+        "[1.1.0]: https://example.invalid/releases/v1.1.0",
+        ""],
+        "\n"))!
+
+// Every finding about a document as `line:col sentence` lines, which is
+// what a failure has to show to be readable.
+fn named(issues: [clogcheck.ClogIssue], d: clogdoc.ClogDoc) -> Str
+    var out: [Str] = []
+    for i in issues
+        let p = clogcheck.issue_position(d, i)
+        list.push(out, "${p.0}:${p.1} ${clogcheck.issue_message(i)}")
+    str.join(out, "\n")
+
+// The sentences of a list of findings, joined.
+fn sentences(issues: [clogcheck.ClogIssue]) -> Str
+    var out: [Str] = []
+    for i in issues
+        list.push(out, clogcheck.issue_message(i))
+    str.join(out, "\n")
+
+// A document with nothing but a title and a pending section.
+fn pending_only() -> clogdoc.ClogDoc
+    clogdoc.parse("# Changelog\n\n## [Unreleased]\n\n### Added\n\n- a thing\n")!
+
+// The first release of a document that must have one, or one built by
+// hand so a passing test cannot crash the run.
+fn one_release(d: clogdoc.ClogDoc) -> ClogRelease
+    let fallback = ClogRelease { version: None, version_text: "", date: None, date_text: "",
+                                 yanked: false, sections: [], preamble_start: 0,
+                                 preamble_end: 0, heading_start: 0, section_end: 0 }
+    list.get(d.releases, 0, fallback)
+
+// The pending section of a document that must have one.
+fn pending_of(d: clogdoc.ClogDoc) -> ClogRelease
+    clogdoc.unreleased(d) ?? one_release(d)
+
+// A release with no heading behind it at all, which is what a release
+// assembled from commits before it is spliced into a document is.
+fn built() -> ClogRelease
+    ClogRelease { version: Some(v("2.0.0")), version_text: "", date: None, date_text: "",
+                  yanked: false, sections: [], preamble_start: 0, preamble_end: 0,
+                  heading_start: 0, section_end: 0 }
+
+@test
+fn test_every_finding_and_every_error_answers_for_itself() [io]
+    let d = pending_only()
+
+    test.case("seventeen findings, nine of which are must-fix")
+    var must = 0
+    var should = 0
+    for i in every_finding()
+        if clogcheck.severity_of(i) == ClogMustFix
+            must = must + 1
+        else
+            should = should + 1
+    test.assert(must == 9)
+    test.assert(should == 8)
+
+    test.case("and every one of them names a rule rather than a parser state")
+    let said = sentences(every_finding())
+    test.assert(str.contains(said, "write Added, Changed, Deprecated, Removed, Fixed or Security"))
+    test.assert(str.contains(said, "which the document already carries"))
+    test.assert(str.contains(said, "is neither a semantic version nor `Unreleased`"))
+    test.assert(str.contains(said, "releases are dated newest first"))
+    test.assert(str.contains(said, "add `[1.2.3]: <url>` at the foot of the file"))
+
+    test.case("and every one of them answers the byte it is about")
+    test.assert(clogcheck.issue_at(ClogEmptyEntry(17)) == 17)
+    test.assert(clogcheck.issue_at(ClogVersionOrder(12, "1.2.3", "2.0.0")) == 12)
+    test.assert(clogcheck.issue_at(ClogIssue.ClogVersionNotNewer(13, "1.0.0", "1.2.3")) == 13)
+    test.assert(clogcheck.issue_at(ClogEmptyRelease(18, "1.2.3")) == 18)
+
+    test.case("and a position is a 1-based line and column read off the document")
+    let p = clogcheck.issue_position(d, ClogEmptyEntry(0))
+    test.assert(p.0 == 1)
+    test.assert(p.1 == 1)
+    test.assert(clogcheck.render_issue(d, ClogEmptyEntry(0), "CHANGELOG.md") ==
+                "CHANGELOG.md:1:1: an entry has no text — write what changed, or remove the bullet")
+
+    test.case("six errors, and only the two that mean the bytes could not be read")
+    var parse_errors = 0
+    var messages: [Str] = []
+    for e in every_error()
+        list.push(messages, e.message())
+        if clogerr.is_parse_error(e)
+            parse_errors = parse_errors + 1
+    test.assert(parse_errors == 2)
+    let prose = str.join(messages, "\n")
+    test.assert(str.contains(prose, "not markdown this package can walk"))
+    test.assert(str.contains(prose, "there is nothing to promote"))
+    test.assert(str.contains(prose, "an entry must carry text"))
+    test.assert(str.contains(prose, "is not greater than 2.0.0"))
+
+    test.case("and the two that name a place answer it, and the rest answer -1")
+    test.assert(clogerr.error_at(ClogError.ClogNotMarkdown(5, "no markdown here")) == 5)
+    test.assert(clogerr.error_at(ClogError.ClogTooDeep(7, 64)) == 7)
+    test.assert(clogerr.error_at(ClogError.ClogNothingToPromote) == -1)
+    test.assert(clogerr.error_at(ClogError.ClogUnreleasedEmpty) == -1)
+    test.assert(clogerr.error_at(ClogError.ClogVersionNotNewer("1.0.0", "2.0.0")) == -1)
+    test.assert(clogerr.error_at(ClogError.ClogEmptyEntryText) == -1)
+
+    test.case("and a refusal is rendered against the name the caller opened it under")
+    test.assert(clogerr.render(ClogError.ClogNotMarkdown(5, "no markdown here"), "CHANGELOG.md") ==
+                "CHANGELOG.md: the text is not markdown this package can walk: no markdown here")
+    test.assert(clogerr.render(ClogError.ClogEmptyEntryText, "CHANGELOG.md") ==
+                "CHANGELOG.md: an entry must carry text")
+    test.assert(clogerr.render(ClogError.ClogUnreleasedEmpty, "CHANGELOG.md") ==
+                "CHANGELOG.md: the Unreleased section holds no entries, so there is nothing to promote")
+    test.assert(clogerr.default_depth() == 64)
+
+@test
+fn test_a_document_with_every_fault_names_each_one_where_it_is() [io]
+    let d = clogdoc.parse(every_fault())!
+
+    test.case("nineteen findings — the list is every fault, not the first of each kind")
+    let issues = clogcheck.check(d)
+    test.assert(list.len(issues) == 19)
+
+    test.case("grouped by rule, and each finding names the line it is about — the date rule the line of the release it is about, which is the one above the release it was found at")
+    let want = str.join(["27:1 `### Performance` is not one of the six kinds — write Added, Changed, Deprecated, Removed, Fixed or Security",
+                         "49:1 `[9.9.9]` is defined and nothing refers to it",
+                         "3:1 `[Unreleased]` is a link reference with no definition — add `[Unreleased]: <url>` at the foot of the file",
+                         "9:1 `[2.0.0]` is a link reference with no definition — add `[2.0.0]: <url>` at the foot of the file",
+                         "15:1 `Added` is out of the standard's order — Added, Changed, Deprecated, Removed, Fixed, Security",
+                         "17:1 an entry has no text — write what changed, or remove the bullet",
+                         "19:1 version 2.0.0 appears twice — a consumer asking for it gets one of the two",
+                         "19:1 `[2.0.0]` is a link reference with no definition — add `[2.0.0]: <url>` at the foot of the file",
+                         "21:1 the `Added` section has no entries — write one, or remove the heading",
+                         "23:1 `Added` appears twice in one release — a consumer reading it gets one of the two",
+                         "31:1 a release heading carries a date — write `## [1.6.0] - YYYY-MM-DD`",
+                         "31:1 `[1.6.0]` is a link reference with no definition — add `[1.6.0]: <url>` at the foot of the file",
+                         "37:1 `bad-date` is not an ISO 8601 calendar date — write `YYYY-MM-DD`",
+                         "37:1 `[1.5.0]` is a link reference with no definition — add `[1.5.0]: <url>` at the foot of the file",
+                         "37:1 release 1.5.0 carries no notes — a version a reader cannot decide about",
+                         "19:1 release 2.0.0 is dated before a release below it — releases are dated newest first",
+                         "41:1 `[1.4.0]` is a link reference with no definition — add `[1.4.0]: <url>` at the foot of the file",
+                         "41:1 release 1.4.0 carries no notes — a version a reader cannot decide about",
+                         "43:1 `1.2.x` is neither a semantic version nor `Unreleased` — write `MAJOR.MINOR.PATCH`"],
+                        "\n")
+    test.assert(named(issues, d) == want)
+
+    test.case("the date rule reads the way the standard does, and not the other way round")
+    // Newest first, so every date below the first is the earlier one.  A
+    // document that does that has nothing to say about it — and read
+    // backwards, this rule flagged every release below the first of a
+    // file that was already in the standard's order, this package's own
+    // `CHANGELOG.md` among them.
+    test.assert(list.len(clogcheck.check(newest_first())) == 0)
+
+    test.case("and the release it names is the one whose date is the earlier")
+    // Versions descending and dates ascending: only the date rule can
+    // speak, and the release it is about is the one ABOVE the later date
+    // — the release dated before a release below it, which is what the
+    // message says and what the variant's own comment says.
+    test.assert(named(clogcheck.check(back_dated()), back_dated()) ==
+                "9:1 release 1.2.0 is dated before a release below it — releases are dated newest first")
+
+    test.case("and the gate acts on the must-fix eight of the nineteen")
+    test.assert(list.len(clogcheck.must_fix(d)) == 8)
+    test.assert(not clogcheck.is_conforming(d))
+    test.assert(clogcheck.is_conforming(pending_only()))
+
+    test.case("the gate adds the Unreleased question a document's own check does not ask")
+    test.assert(list.len(clogcheck.check_for_publish(d, v("3.0.0"))) == 8)
+    test.assert(list.len(clogcheck.check_for_publish(d, v("2.0.0"))) == 9)
+    test.assert(str.contains(sentences(clogcheck.check_for_publish(d, v("2.0.0"))),
+                             "version 2.0.0 is not greater than 2.0.0"))
+
+    test.case("a document with no title, no Unreleased and its releases the wrong way round")
+    let backwards = clogdoc.parse("## [1.0.0] - 2025-01-01\n\n### Added\n\n- a thing\n\n## [2.0.0] - 2026-01-01\n\n### Added\n\n- a newer thing\n")!
+    let found = named(clogcheck.check(backwards), backwards)
+    test.assert(str.contains(found, "1:1 a changelog opens with a title — write `# Changelog`"))
+    test.assert(str.contains(found, "1:1 a changelog keeps an `## [Unreleased]` section for changes not yet released"))
+    test.assert(str.contains(found,
+        "7:1 release 2.0.0 is listed after 1.0.0 — a document lists its releases newest first"))
+    test.assert(list.len(clogcheck.check_for_publish(backwards, v("3.0.0"))) == 2)
+    test.assert(not clogcheck.ready_to_publish(backwards, v("3.0.0")))
+
+    test.case("and a document whose newest release is 2.0.0 is refused a cut of 2.0.0")
+    let again = clogdoc.parse("# Changelog\n\n## [Unreleased]\n\n### Added\n\n- a thing\n\n## [2.0.0] - 2026-01-01\n\n### Added\n\n- an old thing\n\n[Unreleased]: https://example.invalid/a\n[2.0.0]: https://example.invalid/b\n")!
+    test.assert(list.len(clogcheck.check(again)) == 0)
+    test.assert(clogcheck.ready_to_publish(again, v("3.0.0")))
+    test.assert(not clogcheck.ready_to_publish(again, v("2.0.0")))
+    test.assert(list.len(clogcheck.check_for_publish(again, v("2.0.0"))) == 1)
+
+    test.case("and a document that is only a pending section has no newest version to compare")
+    test.assert(clogdoc.latest_version(pending_only()) == None)
+    test.assert(list.len(clogcheck.check_for_publish(pending_only(), v("0.1.0"))) == 0)
+    test.assert(clogcheck.ready_to_publish(pending_only(), v("0.1.0")))
+
+@test
+fn test_a_heading_shape_no_writer_here_produces_still_reads() [io]
+    test.case("a closing run of `#`s is not part of the version or the date")
+    let closed = clogdoc.parse("# Changelog\n\n## [1.2.3] - 2026-01-01 ##\n\n### Added\n\n- a thing\n")!
+    let r = one_release(closed)
+    test.assert(r.version_text == "1.2.3")
+    test.assert(r.date_text == "2026-01-01")
+
+    test.case("trailing spaces after the heading are not part of the date")
+    let padded = clogdoc.parse("# Changelog\n\n## [1.2.3] - 2026-01-01   \n\n### Added\n\n- a thing\n")!
+    test.assert(one_release(padded).date_text == "2026-01-01")
+
+    test.case("an en dash separates a version from a date as the em dash this tree writes does")
+    let dashed = clogdoc.parse("# Changelog\n\n## [1.2.3] – 2026-01-01\n\n### Added\n\n- a thing\n")!
+    let en = one_release(dashed)
+    test.assert(en.version_text == "1.2.3")
+    test.assert(en.date_text == "2026-01-01")
+
+    test.case("a `[` that is never closed still names the version inside it")
+    let open_bracket = clogdoc.parse("# Changelog\n\n## [1.2.3\n\n### Added\n\n- a thing\n")!
+    test.assert(one_release(open_bracket).version_text == "1.2.3")
+
+    test.case("a carriage return off a wire is not part of the heading")
+    let crlf = clogdoc.parse("# Changelog\r\n\r\n## [1.2.3] - 2026-01-01\r\n\r\n### Added\r\n\r\n- a thing\r\n")!
+    let windows = one_release(crlf)
+    test.assert(windows.version_text == "1.2.3")
+    test.assert(windows.date_text == "2026-01-01")
+
+    test.case("a file whose last line has no newline is still a whole file")
+    let last_heading = clogdoc.parse("# Changelog\n\n## [1.2.3] - 2026-01-01")!
+    test.assert(list.len(last_heading.releases) == 1)
+    test.assert(one_release(last_heading).date_text == "2026-01-01")
+
+    test.case("and a bullet that ends the file can still be added to as its own bullet")
+    let last_bullet = clogdoc.parse("# Changelog\n\n## [Unreleased]\n\n### Fixed\n\n- a fix")!
+    test.assert(clogdoc.entry_count(pending_of(last_bullet)) == 1)
+    let grown = clogdoc.add_entry(last_bullet, ClogFixed, "another fix")!
+    test.assert(clogdoc.entry_count(pending_of(grown)) == 2)
+    test.assert(str.ends_with(grown.source, "- a fix\n- another fix\n"))
+
+    test.case("a definition may bracket its destination, which is markdown's own escape")
+    let angled = clogdoc.parse("# Changelog\n\n## [Unreleased]\n\n### Added\n\n- a thing\n\n## [1.2.3] - 2026-01-01\n\n### Added\n\n- an old thing\n\n[Unreleased]: https://example.invalid/a\n[1.2.3]: <https://example.invalid/tag/1.2.3>\n")!
+    match clogdoc.link_of(angled, "1.2.3")
+        None    => test.assert(false)
+        Some(l) => test.assert(l.url == "https://example.invalid/tag/1.2.3")
+    test.assert(list.len(clogcheck.check(angled)) == 0)
+
+    test.case("and a definition need not bracket the version in its label")
+    let bare = clogdoc.parse("# Changelog\n\n## 1.2.3\n\n### Added\n\n- a thing\n\n[1.2.3]: https://example.invalid/tag/1.2.3\n")!
+    match clogdoc.link_of(bare, "1.2.3")
+        None    => test.assert(false)
+        Some(l) => test.assert(l.url == "https://example.invalid/tag/1.2.3")
+
+@test
+fn test_a_link_is_only_defined_where_one_can_be_derived() [io]
+    let when = civil.date(2026, 10, 12)!
+
+    test.case("a version the document does not carry has no release, and neither has an empty one")
+    let one = pending_only()
+    test.assert(clogdoc.release_of(one, v("9.9.9")) == None)
+    test.assert(clogdoc.release_of(one, v("0.1.0")) == None)
+
+    test.case("a definition appended to a file with no final newline is a paragraph of its own")
+    let unterminated = clogdoc.parse("# Changelog\n\n## [Unreleased]\n\n### Fixed\n\n- a fix")!
+    let linked = clogdoc.set_link(unterminated, "1.2.3", "https://example.invalid/tag/1.2.3")
+    test.assert(str.ends_with(linked.source, "- a fix\n\n[1.2.3]: https://example.invalid/tag/1.2.3\n"))
+
+    test.case("a pending section with nothing to derive a URL from is left without one")
+    let bare = clogdoc.parse("# Changelog\n\n## [Unreleased]\n\n### Added\n\n- a thing\n")!
+    let first = clogdoc.promote(bare, v("0.1.0"), when)!
+    test.assert(str.contains(first.source, "## [0.1.0] - 2026-10-12"))
+    test.assert(not str.contains(first.source, "[0.1.0]: "))
+
+    test.case("and so is one whose previous release has no definition either")
+    let shipped = clogdoc.parse("# Changelog\n\n## [Unreleased]\n\n### Added\n\n- a thing\n\n## [1.0.0] - 2026-01-01\n\n### Added\n\n- an old thing\n")!
+    let second = clogdoc.promote(shipped, v("1.1.0"), when)!
+    test.assert(str.contains(second.source, "## [1.1.0] - 2026-10-12"))
+    test.assert(not str.contains(second.source, "[1.1.0]: "))
+
+    test.case("and one whose pending definition names no range is not given a guessed one")
+    let named = clogdoc.parse("# Changelog\n\n## [Unreleased]\n\n### Added\n\n- a thing\n\n[Unreleased]: https://example.invalid/unreleased\n")!
+    let third = clogdoc.promote(named, v("0.1.0"), when)!
+    test.assert(str.contains(third.source, "## [0.1.0] - 2026-10-12"))
+    test.assert(str.contains(third.source, "[Unreleased]: https://example.invalid/unreleased"))
+    test.assert(not str.contains(third.source, "[0.1.0]: "))
+
+    test.case("a definition that does name a range is rewritten to close it")
+    let ranged = clogdoc.parse("# Changelog\n\n## [Unreleased]\n\n### Added\n\n- a thing\n\n[Unreleased]: https://example.invalid/compare/v1.0.0...HEAD\n")!
+    let fourth = clogdoc.promote(ranged, v("1.1.0"), when)!
+    test.assert(str.contains(fourth.source, "[1.1.0]: https://example.invalid/compare/v1.0.0...v1.1.0"))
+
+@test
+fn test_the_six_kinds_and_the_four_bumps_round_trip_by_name() [io]
+    test.case("the six kinds, each answering its own name and reading it back")
+    let kinds = clogdoc.kinds()
+    test.assert(list.len(kinds) == 6)
+    var order = 0
+    for k in kinds
+        let name = clogdoc.kind_name(k)
+        test.assert(clogdoc.kind_order(k) == order)
+        order = order + 1
+        match clogdoc.kind_from_name(name)
+            None       => test.assert(false)
+            Some(back) => test.assert(back == k)
+    test.assert(clogdoc.kind_name(list.get(kinds, 5, ClogAdded)) == "Security")
+    test.assert(clogdoc.kind_from_name("Fixed") == Some(ClogFixed))
+    test.assert(clogdoc.kind_order(ClogSecurity) == 5)
+    test.assert(clogdoc.kind_order(ClogDeprecated) == 2)
+    test.assert(clogdoc.kind_from_name("Performance") == None)
+
+    test.case("the four bumps, each answering its own name and reading it back")
+    test.assert(clogbump.bump_name(ClogNoBump) == "none")
+    test.assert(clogbump.bump_name(ClogPatch) == "patch")
+    test.assert(clogbump.bump_name(ClogMinor) == "minor")
+    test.assert(clogbump.bump_name(ClogMajor) == "major")
+    for name in ["none", "patch", "minor", "major"]
+        let back = clogbump.bump_from_name(name)
+        test.assert(back != None)
+        test.assert(clogbump.bump_name(back ?? ClogNoBump) == name)
+    test.assert(clogbump.bump_from_name(" NONE ") == Some(ClogNoBump))
+    test.assert(clogbump.bump_from_name("sideways") == None)
+
+    test.case("and the pre-1.0 rule moves a breaking change one place down")
+    test.assert(clogbump.apply_bump(v("0.4.2"), ClogMajor) == v("0.5.0"))
+    test.assert(clogbump.apply_bump(v("1.4.2"), ClogMajor) == v("2.0.0"))
+    test.assert(clogbump.apply_bump(v("1.4.2"), ClogMinor) == v("1.5.0"))
+    test.assert(clogbump.apply_bump(v("1.4.2"), ClogPatch) == v("1.4.3"))
+    test.assert(clogbump.apply_bump(v("1.4.2"), ClogNoBump) == v("1.4.2"))
+    test.assert(clogbump.apply_bump(v("1.4.2-rc.1"), ClogPatch) == v("1.4.2"))
+    test.assert(clogbump.apply_bump(v("1.4.2-rc.1"), ClogMinor) == v("1.5.0"))
+    test.assert(clogbump.is_pre_1_0(v("0.9.9")))
+    test.assert(not clogbump.is_pre_1_0(v("1.0.0")))
+    let breaking = [clogconv.parse_subject("feat!: the old flag is gone")]
+    test.assert(clogbump.next_version(v("0.4.2"), breaking, clogconv.default_map()) == v("0.5.0"))
+    test.assert(clogbump.next_version(v("1.4.2"), breaking, clogconv.default_map()) == v("2.0.0"))
+    test.assert(list.len(clogbump.breaking_commits(breaking)) == 1)
+
+    test.case("and `follows` refuses a number that is not the next one")
+    test.assert(clogbump.follows(v("1.2.2"), v("1.2.3")))
+    test.assert(clogbump.follows(v("1.2.2"), v("1.3.0")))
+    test.assert(clogbump.follows(v("1.2.2"), v("2.0.0")))
+    test.assert(clogbump.follows(v("1.0.0-rc.1"), v("1.0.0")))
+    test.assert(not clogbump.follows(v("1.2.2"), v("1.2.5")))
+    test.assert(not clogbump.follows(v("1.2.2"), v("1.4.0")))
+    test.assert(not clogbump.follows(v("1.2.2"), v("3.0.0")))
+    test.assert(not clogbump.follows(v("1.2.3"), v("1.2.3")))
+    test.assert(not clogbump.follows(v("2.0.0"), v("1.0.0")))
+    test.assert(clogbump.bump_at_least(ClogNoBump, ClogPatch) == ClogPatch)
+    test.assert(clogbump.bump_at_least(ClogMajor, ClogMinor) == ClogMajor)
+
+@test
+fn test_a_commit_message_is_read_for_its_body_and_its_footers() [io]
+    test.case("a subject the grammar does not accept is a plain subject, not a fault")
+    test.assert(clogconv.parse_subject("just a plain subject").commit_type == "")
+    test.assert(not clogconv.is_conventional(clogconv.parse_subject("just a plain subject")))
+    test.assert(clogconv.parse_subject("feat: ").commit_type == "")
+    test.assert(clogconv.parse_subject("feat(parser: a thing").commit_type == "")
+    test.assert(clogconv.parse_subject("feat parser: a thing").commit_type == "")
+
+    test.case("and a URL in a subject is not read as a type with a colon after it")
+    let looks_typed = clogconv.parse_subject("http://example.invalid/42 broke it")
+    test.assert(looks_typed.commit_type == "")
+    test.assert(not clogconv.is_conventional(looks_typed))
+    test.assert(looks_typed.description == "")
+    test.assert(looks_typed.subject == "http://example.invalid/42 broke it")
+
+    test.case("a carriage return off a wire is not part of the subject")
+    let cr = clogconv.parse_subject("fix: a thing\r")
+    test.assert(cr.commit_type == "fix")
+    test.assert(cr.description == "a thing")
+
+    test.case("no blank line at all means no footer section at all")
+    let flat = clogconv.parse_message("fix: a thing")
+    test.assert(list.len(flat.footers) == 0)
+    test.assert(flat.body == "")
+
+    test.case("a last paragraph that is not all trailers is a body, colon and all")
+    let prose = clogconv.parse_message("fix: a thing\n\nwe shipped it today\n")
+    test.assert(list.len(prose.footers) == 0)
+    test.assert(str.contains(prose.body, "we shipped it today"))
+    let spaced = clogconv.parse_message("fix: a thing\n\nwe shipped it: today\n")
+    test.assert(list.len(spaced.footers) == 0)
+    test.assert(str.contains(spaced.body, "we shipped it: today"))
+
+    test.case("and a trailer section is read as trailers, two of them")
+    let trailers = clogconv.parse_message("fix: a thing\n\nRefs: #42\nReviewed-by: a person\n")
+    test.assert(list.len(trailers.footers) == 2)
+    test.assert(trailers.body == "")
+    test.assert(clogconv.footer(trailers, "refs") == "#42")
+    test.assert(clogconv.footer(trailers, "nothing") == "")
+
+    test.case("a break named in a footer is the same break as a `!` in the subject")
+    let bang = clogconv.parse_subject("feat!: a thing")
+    test.assert(clogconv.is_breaking(bang))
+    test.assert(clogconv.entry_of(bang) == "**BREAKING** a thing")
+    let spelled = clogconv.parse_message("feat: a thing\n\nBREAKING CHANGE: the flag is gone\n")
+    test.assert(clogconv.is_breaking(spelled))
+    test.assert(clogconv.entry_of(spelled) == "**BREAKING** a thing — the flag is gone")
+    test.assert(clogconv.subject_of(spelled) == "feat: a thing")
+
+    test.case("a type the map does not know goes nowhere, and a rule can be added to it")
+    let m = clogconv.default_map()
+    test.assert(clogconv.kind_of(m, clogconv.parse_subject("just a plain subject")) == None)
+    test.assert(clogconv.kind_of(m, clogconv.parse_subject("tidy: nothing")) == None)
+    test.assert(not clogconv.has_rule(m, "wip"))
+    let unknown = [clogconv.parse_subject("tidy: nothing")]
+    test.assert(str.join(clogconv.unmapped_types(m, unknown), ",") == "tidy")
+    let wider = clogconv.with_rule(m, "wip", ClogChanged, false)
+    test.assert(clogconv.has_rule(wider, "wip"))
+    test.assert(clogconv.kind_of(wider, clogconv.parse_subject("wip: a thing")) == Some(ClogChanged))
+    let mixed = [clogconv.parse_subject("wip: a thing"),
+                 clogconv.parse_subject("tidy: nothing")]
+    test.assert(list.len(clogconv.commits_for(wider, mixed, ClogChanged)) == 1)
+    test.assert(list.len(clogconv.commits_for(m, mixed, ClogChanged)) == 0)
+
+@test
+fn test_a_release_built_by_hand_renders_and_splices() [io]
+    let d = pending_only()
+
+    test.case("a release with no version text on it falls back to the version it holds")
+    let r = built()
+    test.assert(str.starts_with(clogrender.release(d, r), "## [2.0.0]"))
+    test.assert(clogrender.release_len(d, r) == str.len(clogrender.release(d, r)))
+
+    test.case("and one with neither falls back to the pending section's own heading")
+    let nothing = clogdoc.parse("")!
+    let none = one_release(nothing)
+    test.assert(str.starts_with(clogrender.release(d, none), "## [Unreleased]"))
+    test.assert(clogrender.release_len(d, none) == str.len(clogrender.release(d, none)))
+
+    test.case("a release with no section of its own renders as nothing at all")
+    test.assert(clogdoc.release_text(d, r) == "")
+    test.assert(list.len(clogdoc.entry_texts(d, r)) == 0)
+
+    test.case("and an entry whose range is outside the document is clamped, not cut")
+    let behind = ClogEntry { start: -5, end: 2, depth: 0, text: "" }
+    let beyond = ClogEntry { start: 5000, end: 6000, depth: 0, text: "" }
+    test.assert(clogdoc.entry_text(d, behind) == "# ")
+    test.assert(clogdoc.entry_text(d, beyond) == "")
+    let wrote = ClogEntry { start: 0, end: 0, depth: 0, text: "from a commit" }
+    test.assert(clogdoc.entry_text(d, wrote) == "from a commit")
+
+    test.case("and a section built by hand renders as its bullets")
+    let sec = ClogSection { kind: ClogAdded, entries: [wrote], at: 0 }
+    test.assert(str.contains(clogrender.section(d, sec), "- from a commit"))
+
+    test.case("a document with no pending section takes the new release above its newest")
+    let last = clogdoc.parse("# Changelog\n\n## [1.0.0] - 2026-01-01\n\n### Added\n\n- an old thing")!
+    let cs = [clogconv.parse_subject("feat: a new thing")]
+    let fresh = clogrender.release_from_commits(cs, clogconv.default_map(), Some(v("2.0.0")), None, false)
+    let spliced = clogrender.insert_release(last, fresh)
+    test.assert(str.starts_with(spliced.source, "# Changelog\n\n## [2.0.0]"))
+    test.assert(str.contains(spliced.source, "## [1.0.0] - 2026-01-01"))
+    test.assert(clogrender.document_len(spliced) == str.len(clogrender.document(spliced)))
+
+    test.case("and a document with no release at all takes it at the end, past a missing newline")
+    let unpublished = clogdoc.parse("# Changelog\n\nNothing has been released yet.")!
+    let first = clogrender.release_from_commits(cs, clogconv.default_map(), Some(v("0.1.0")), None, false)
+    let appended = clogrender.insert_release(unpublished, first)
+    test.assert(str.contains(appended.source, "Nothing has been released yet.\n\n## [0.1.0]"))
+    test.assert(clogrender.document_len(appended) == str.len(clogrender.document(appended)))
+
+    test.case("and a bullet that would read as markdown is escaped")
+    test.assert(clogrender.needs_escape("# a heading"))
+    test.assert(clogrender.needs_escape("- a bullet"))
+    test.assert(clogrender.needs_escape("+ a bullet"))
+    test.assert(clogrender.needs_escape("* a bullet"))
+    test.assert(clogrender.needs_escape("1. a step"))
+    test.assert(not clogrender.needs_escape("a thing"))
+    test.assert(not clogrender.needs_escape("1a thing"))
+    test.assert(clogrender.escape_entry("* a bullet") == "\\* a bullet")
+    test.assert(clogrender.escape_entry("- a bullet") == "\\- a bullet")
+    test.assert(clogrender.escape_entry("1. a step") == "1\\. a step")
+    test.assert(clogrender.escape_entry("a thing") == "a thing")
+
+@test
+fn test_add_entry_opens_the_section_a_document_has_not_got() [io]
+    test.case("an empty document grows a title-less Unreleased section at its top")
+    let blank = clogdoc.parse("")!
+    test.assert(list.len(blank.releases) == 0)
+    let opened = clogdoc.add_entry(blank, ClogAdded, "the first thing")!
+    test.assert(list.len(opened.releases) == 1)
+    test.assert(str.starts_with(opened.source, "## [Unreleased]\n\n### Added\n\n- the first thing\n"))
+    test.assert(clogdoc.title(opened) == "")
+
+    test.case("a kind heading with no bullets under it gains one rather than a second heading")
+    let headed = clogdoc.parse("# Changelog\n\n## [Unreleased]\n\n### Fixed\n\n## [1.0.0] - 2026-01-01\n\n### Added\n\n- a thing\n")!
+    let filled = clogdoc.add_entry(headed, ClogFixed, "a fix")!
+    test.assert(str.contains(filled.source, "### Fixed\n\n- a fix\n"))
+    test.assert(str.contains(filled.source, "## [1.0.0] - 2026-01-01"))
+    test.assert(clogdoc.entry_count(pending_of(filled)) == 1)
+
+    test.case("and a kind that belongs after every section there is joins at the section's end")
+    let only_added = clogdoc.parse("# Changelog\n\n## [Unreleased]\n\n### Added\n\n- a thing\n\n## [1.0.0] - 2026-01-01\n\n### Added\n\n- an old thing\n")!
+    let appended = clogdoc.add_entry(only_added, ClogFixed, "a fix")!
+    test.assert(str.contains(appended.source, "- a thing\n\n### Fixed\n\n- a fix\n\n## [1.0.0]"))
+    test.assert(clogdoc.entry_count(pending_of(appended)) == 2)
+
+    test.case("an entry with no text at all is refused rather than written")
+    match clogdoc.add_entry(only_added, ClogFixed, "   ")
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(e == ClogError.ClogEmptyEntryText)
+
+    test.case("a document with no pending section grows a whole release at its top")
+    let released = clogdoc.parse("# Changelog\n\n## [1.0.0] - 2026-01-01\n\n### Added\n\n- an old thing\n")!
+    let grown = clogdoc.add_entry(released, ClogFixed, "a fix")!
+    test.assert(str.starts_with(grown.source, "# Changelog\n\n## [Unreleased]\n\n### Fixed\n\n- a fix\n"))
+    test.assert(str.contains(grown.source, "## [1.0.0] - 2026-01-01"))

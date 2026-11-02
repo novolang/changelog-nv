@@ -9,10 +9,9 @@ package brings both to novo-lang, and joins them: a changelog is read into
 releases, a commit subject is read into its parts, and the commits of a range
 become the next version and the release section that announces it.
 
-**Status: NOT IMPLEMENTED — interface only.** Every function is declared with
-its full signature, but every body is a `todo()` that panics when called. The
-package is published so its design can be reviewed and depended on before it is
-implemented. Version 0.1.0 will be the first working release.
+Every function is written, and the six suites under `tests/` pass. The design was published first, as `0.0.1` through `0.0.3`, so
+that it could be reviewed and depended on before it was implemented; this is
+the first working release.
 
 ## What it is
 
@@ -91,8 +90,7 @@ fn main() [io]
                         Ok(cut) => println(clogrender.document(cut))
 ```
 
-Build and test with `novo pkg build` and `novo test`. Today `novo test` fails on
-purpose: every test reaches a `not implemented` panic.
+Build and test with `novo pkg build` and `novo test`.
 
 ## What the package contains
 
@@ -224,9 +222,20 @@ novo test tests/clogbump_tests.nv        # the next version
 novo test tests/clogcheck_tests.nv       # the findings and their severities
 ```
 
-`novo test` fails on purpose today. Every assertion reaches a `not implemented:
-changelog-nv.<module>.<fn>` panic, because every body is a `todo()`. The tests
-are the specification the implementation will have to satisfy.
+`tests/clogdoc_edge_tests.nv` is a supplementary suite beside those four. It
+carries `../lsm-nv/CHANGELOG.md` embedded verbatim — a changelog another package
+in this repository wrote, with em-dash dates, a `### Known` heading outside the
+six, and bullets with no kind heading over them — and asserts that
+`parse(document(parse(text)))` equals `parse(text)` for it. It also pins that
+`promote` is a splice: every byte of the pending section, fenced code and nested
+bullets included, arrives at the release unchanged, and the whole growth of the
+file is the two headings and one link line the release adds.
+
+`tests/clogsurface_tests.nv` is the second supplementary suite, and it covers the
+surface a caller builds by hand rather than the one a document reaches: every
+finding and every error answers for itself, a document with every fault reports
+each one at the line and column it is on, and the six kinds, the four bumps, a
+hand-built release and a commit message's body and footers round-trip by name.
 
 The document fixtures come from the `spec/` directory of the `keep-a-changelog`
 Ruby gem, which implements the standard. The commit fixtures are the
@@ -242,25 +251,10 @@ that `promote` dates the Unreleased section and leaves every other byte alone.
 
 ## Implementation status
 
-| Item | Implemented |
-| --- | --- |
-| `clogdoc.ClogKind`, `.ClogEntry`, `.ClogSection`, `.ClogRelease`, `.ClogDoc`, `.ClogLink` | declared |
-| `clogdoc.parse`, `.parse_with`, `.position_of`, `.empty_doc` | no |
-| `clogdoc`'s fourteen readers, from `unreleased` to `link_of` | no |
-| `clogdoc.kind_name`, `.kind_from_name`, `.kinds`, `.kind_order` | no |
-| `clogdoc.promote`, `.add_entry`, `.set_link` | no |
-| `clogconv.ClogCommit`, `.ClogFooter`, `.ClogRule`, `.ClogMap` | declared |
-| `clogconv.parse_subject`, `.parse_message`, `.is_conventional` | no |
-| `clogconv.is_breaking`, `.breaking_description`, `.footer`, `.footers_of`, `.type_ok` | no |
-| `clogconv.subject_of`, `.entry_of` | no |
-| `clogconv.default_map`, `.with_rule`, `.kind_of`, `.has_rule`, `.unmapped_types`, `.commits_for` | no |
-| `clogbump.ClogBump` | declared |
-| `clogbump`'s ten functions, from `bump_of` to `follows` | no |
-| `clogrender`'s sixteen functions, from `release_into` to `needs_escape` | no |
-| `clogcheck.ClogSeverity`, `.ClogIssue` | declared |
-| `clogcheck`'s eleven functions, from `check` to `ready_to_publish` | no |
-| `clogerr.ClogError` and `impl Error for ClogError` | declared |
-| `clogerr.error_at`, `.is_parse_error`, `.render`, `.default_depth` | no |
+Every module under `src/` is implemented and every test passes. `clogcheck`
+answers the rules of the standard this package knows; the `### Known` section of
+`CHANGELOG.md` names what it does not, and the defects of novo 0.20.2 the
+implementation is written around.
 
 ## Licence
 

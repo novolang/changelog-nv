@@ -1,8 +1,6 @@
 // clogconv.nv — Conventional Commits, and the mapping neither standard
 // defines.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // WHAT A CONVENTIONAL COMMIT IS.  A subject line of the shape
 //
 //     <type>[(<scope>)][!]: <description>
@@ -31,6 +29,8 @@
 // because the specification allows any of them.  A tool that wants a
 // closed vocabulary checks the map.
 
+use std.list
+use std.str
 use clogdoc
 
 // One parsed commit.
@@ -93,6 +93,151 @@ pub struct ClogMap
     // change a reader must not find under `Fixed`.
     breaking_is_changed: Bool
 
+// ── The internals ────────────────────────────────────────────────────
+
+// A commit with nothing parsed out of it, which is what a
+// non-conventional subject answers.
+//
+// `subject` is the line as written, so a caller that only wants to show
+// a history can.
+fn plain(subject: Str) -> ClogCommit
+    ClogCommit { commit_type: "", scope: "", breaking: false, description: "",
+                 body: "", footers: no_footers(), subject: subject }
+
+// A fresh footer list, for the commit a subject alone parses to.
+fn no_footers() -> [ClogFooter]
+    let none: [ClogFooter] = []
+    none
+
+// A fresh rule list, for the map `default_map` is about to build.
+fn no_rules() -> [ClogRule]
+    let none: [ClogRule] = []
+    none
+
+// Whether a byte is whitespace for the type grammar.  The three the
+// specification's own word boundary admits, plus a carriage return,
+// which a message read off a wire may carry.
+fn is_space_byte(b: Int) -> Bool
+    b == ' ' or b == '\t' or b == '\n' or b == '\r'
+
+// The line without a trailing carriage return, so a message that came
+// from a wire or an editor is read the same as one from a file.
+fn without_cr(line: Str) -> Str
+    if str.ends_with(line, "\r")
+        return str.slice(line, 0, str.len(line) - 1)
+    line
+
+// The index of the first `": "` at or after `from`, or -1.  The
+// specification requires the space after the colon, and requiring it is
+// what keeps `http://example.invalid/` from parsing as a `http` commit.
+fn subject_colon(line: Str) -> Int
+    var i = 0
+    var n = str.len(line)
+    while i + 1 < n
+        if str.byte_at_or(line, i, 0) == ':' and str.byte_at_or(line, i + 1, 0) == ' '
+            return i
+        i = i + 1
+    -1
+
+// Whether a byte is one a commit type may be made of: everything except
+// the whitespace the grammar refuses.
+fn type_byte_ok(b: Int) -> Bool
+    not is_space_byte(b)
+
+// The token of a footer line, and where it ends, or `None` when the
+// line is not a trailer.
+//
+// `": "` is looked for first, then `" #"`, which is the order the
+// specification writes them in.
+fn separator_at(line: Str) -> (Int, Str)
+    var i = 0
+    var n = str.len(line)
+    while i + 1 < n
+        if str.byte_at_or(line, i, 0) == ':' and str.byte_at_or(line, i + 1, 0) == ' '
+            return (i, ": ")
+        i = i + 1
+    var j = 0
+    while j + 1 < n
+        if str.byte_at_or(line, j, 0) == ' ' and str.byte_at_or(line, j + 1, 0) == '#'
+            return (j, " #")
+        j = j + 1
+    (-1, "")
+
+// Whether a token is one of the two spellings the specification gives
+// the breaking-change footer, which is the one token allowed to hold a
+// space.
+fn is_breaking_token(token: Str) -> Bool
+    let t = str.lower(token)
+    t == "breaking change" or t == "breaking-change"
+
+// Whether a token names what it says it does: a noun, no whitespace.
+fn token_ok(token: Str) -> Bool
+    if is_breaking_token(token)
+        return true
+    type_ok(token)
+
+// The footer a line is, or `None` when the line is not a trailer at
+// all.  A line whose token holds a space — a body sentence with a colon
+// in it — is not a trailer.
+fn trailer_of(line: Str) -> ?ClogFooter
+    let text = without_cr(line)
+    let cut = separator_at(text)
+    if cut.0 < 0
+        return None
+    let token = str.slice(text, 0, cut.0)
+    if not token_ok(token)
+        return None
+    Some(ClogFooter { token: token, separator: cut.1,
+                      value: str.trim(str.slice(text, cut.0 + str.len(cut.1), str.len(text))) })
+
+// Every line of a run is a trailer, which is what makes it the footer
+// section rather than a paragraph.
+fn all_trailers(lines: [Str]) -> Bool
+    for line in lines
+        if trailer_of(line) == None
+            return false
+    true
+
+// The texts of a half-open range of lines, joined.
+fn join_lines(lines: [Str], lo: Int, hi: Int) -> Str
+    var parts: [Str] = []
+    var i = lo
+    while i < hi
+        list.push(parts, without_cr(list.get(lines, i, "")))
+        i = i + 1
+    str.join(parts, "\n")
+
+// The index one past the last line that holds anything.  A message read
+// from a file ends with a newline, and the empty line that produces is
+// not the blank line a footer section follows.
+fn content_end(lines: [Str]) -> Int
+    var end = list.len(lines)
+    while end > 0 and str.trim(list.get(lines, end - 1, "")) == ""
+        end = end - 1
+    end
+
+// The index of the last blank line strictly inside `[1, end)`, or -1.
+//
+// The subject is line 0 and is never blank, so the search starts at 1:
+// a message with no body and no footers has no blank line to find.
+fn last_blank(lines: [Str], end: Int) -> Int
+    var at = -1
+    var i = 1
+    while i < end
+        if str.trim(list.get(lines, i, "")) == ""
+            at = i
+        i = i + 1
+    at
+
+// The lines of a half-open range, as a list.
+fn line_slice(lines: [Str], lo: Int, hi: Int) -> [Str]
+    var out: [Str] = []
+    var i = lo
+    while i < hi
+        list.push(out, list.get(lines, i, ""))
+        i = i + 1
+    out
+
 // ── Parsing ──────────────────────────────────────────────────────────
 
 // Read a subject line.
@@ -111,7 +256,38 @@ pub struct ClogMap
 //     println("${c.commit_type} ${c.scope} ${c.breaking}")
 // ```
 pub fn parse_subject(line: Str) -> ClogCommit []
-    todo("changelog-nv.clogconv.parse_subject")
+    let text = str.trim(without_cr(line))
+    let cut = subject_colon(text)
+    if cut < 1
+        return plain(text)
+    var head = str.slice(text, 0, cut)
+    let description = str.trim(str.slice(text, cut + 2, str.len(text)))
+    if description == ""
+        // cov: skip — the subject is trimmed before the colon is
+        // looked for, so a subject that ends at its colon is caught by
+        // the `cut < 1` branch above and a description of whitespace
+        // alone cannot be left behind.
+        return plain(text)
+    var breaking = false
+    if str.ends_with(head, "!")
+        breaking = true
+        head = str.slice(head, 0, str.len(head) - 1)
+    var scope = ""
+    var commit_type = head
+    let open = str.index(head, "(")
+    match open
+        None    =>
+            commit_type = head
+        Some(i) =>
+            if not str.ends_with(head, ")")
+                return plain(text)
+            commit_type = str.slice(head, 0, i)
+            scope = str.slice(head, i + 1, str.len(head) - 1)
+    if not type_ok(commit_type)
+        return plain(text)
+    ClogCommit { commit_type: commit_type, scope: scope, breaking: breaking,
+                 description: description, body: "", footers: no_footers(),
+                 subject: text }
 
 // Read a whole commit message: subject, body and footers.
 //
@@ -120,11 +296,36 @@ pub fn parse_subject(line: Str) -> ClogCommit []
 // a body whose last paragraph happens to contain a colon is a body and
 // not a footer.
 pub fn parse_message(message: Str) -> ClogCommit []
-    todo("changelog-nv.clogconv.parse_message")
+    let lines = str.split_lines(message)
+    let head = parse_subject(list.get(lines, 0, ""))
+    let end = content_end(lines)
+    let blank = last_blank(lines, end)
+    if blank < 0
+        return with_body(head, join_lines(lines, 1, end), no_footers())
+    let tail = line_slice(lines, blank + 1, end)
+    if not all_trailers(tail)
+        return with_body(head, join_lines(lines, 1, end), no_footers())
+    var footers: [ClogFooter] = []
+    for line in tail
+        match trailer_of(line)
+            Some(f) =>
+                list.push(footers, f)
+            None    =>
+                // cov: skip — the tail passed `all_trailers`, so every
+                // line of it answered a footer; the arm is what keeps
+                // the match total.
+                ()
+    with_body(head, join_lines(lines, 1, blank), footers)
+
+// The same commit with its body and footers filled in.
+fn with_body(c: ClogCommit, body: Str, footers: [ClogFooter]) -> ClogCommit
+    ClogCommit { commit_type: c.commit_type, scope: c.scope, breaking: c.breaking,
+                 description: c.description, body: str.trim(body), footers: footers,
+                 subject: c.subject }
 
 // Whether a subject is a conventional commit at all.
 pub fn is_conventional(c: ClogCommit) -> Bool []
-    todo("changelog-nv.clogconv.is_conventional")
+    c.commit_type != ""
 
 // Whether a commit declares a breaking change, by either spelling.
 //
@@ -141,7 +342,17 @@ pub fn is_conventional(c: ClogCommit) -> Bool []
 //     println("${clogconv.is_breaking(c)}")
 // ```
 pub fn is_breaking(c: ClogCommit) -> Bool []
-    todo("changelog-nv.clogconv.is_breaking")
+    if c.breaking
+        return true
+    breaking_footer(c) != None
+
+// The footer that declares the break, or `None`.  Both spellings of the
+// token name the same thing.
+fn breaking_footer(c: ClogCommit) -> ?ClogFooter
+    for f in c.footers
+        if is_breaking_token(f.token)
+            return Some(f)
+    None
 
 // The description of the break, from a `BREAKING CHANGE` footer, or
 // the empty string.
@@ -150,20 +361,30 @@ pub fn is_breaking(c: ClogCommit) -> Bool []
 // not something a reader can act on and "the `--strict` flag is gone;
 // use `--checks=all`" is.
 pub fn breaking_description(c: ClogCommit) -> Str []
-    todo("changelog-nv.clogconv.breaking_description")
+    match breaking_footer(c)
+        None    => ""
+        Some(f) => f.value
 
 // A footer's value by token, or the empty string.
 //
 // Case-insensitive on the token, because `Reviewed-by` and
 // `Reviewed-By` are one trailer to git.
 pub fn footer(c: ClogCommit, token: Str) -> Str []
-    todo("changelog-nv.clogconv.footer")
+    let values = footers_of(c, token)
+    if list.len(values) == 0
+        return ""
+    values[0]
 
 // Every footer with a token, in order.
 //
 // A list because `Co-authored-by` legitimately repeats.
 pub fn footers_of(c: ClogCommit, token: Str) -> [Str] []
-    todo("changelog-nv.clogconv.footers_of")
+    let wanted = str.lower(token)
+    var out: [Str] = []
+    for f in c.footers
+        if str.lower(f.token) == wanted
+            list.push(out, f.value)
+    out
 
 // Whether a string is a legal commit type under the specification's
 // grammar: a noun, no whitespace, at least one character.
@@ -172,7 +393,14 @@ pub fn footers_of(c: ClogCommit, token: Str) -> [Str] []
 // specification allows any of them.  A project with a closed vocabulary
 // checks its own `ClogMap`.
 pub fn type_ok(s: Str) -> Bool []
-    todo("changelog-nv.clogconv.type_ok")
+    if str.len(s) == 0
+        return false
+    var i = 0
+    while i < str.len(s)
+        if not type_byte_ok(str.byte_at_or(s, i, 0))
+            return false
+        i = i + 1
+    true
 
 // ── Rendering a commit back ──────────────────────────────────────────
 
@@ -182,7 +410,14 @@ pub fn type_ok(s: Str) -> Bool []
 // conventional, which is the property a commit-message hook that
 // rewrites a subject needs.
 pub fn subject_of(c: ClogCommit) -> Str []
-    todo("changelog-nv.clogconv.subject_of")
+    if not is_conventional(c)
+        return c.subject
+    var head = c.commit_type
+    if c.scope != ""
+        head = head + "(" + c.scope + ")"
+    if c.breaking
+        head = head + "!"
+    "${head}: ${c.description}"
 
 // The changelog entry a commit becomes.
 //
@@ -192,9 +427,21 @@ pub fn subject_of(c: ClogCommit) -> Str []
 // because that is what a reader deciding whether to upgrade is looking
 // for.
 pub fn entry_of(c: ClogCommit) -> Str []
-    todo("changelog-nv.clogconv.entry_of")
+    var head = c.description
+    if c.scope != ""
+        head = "${c.scope}: ${c.description}"
+    if not is_breaking(c)
+        return head
+    let why = breaking_description(c)
+    if why != ""
+        return "**BREAKING** ${head} — ${why}"
+    "**BREAKING** ${head}"
 
 // ── The mapping ──────────────────────────────────────────────────────
+
+// A rule for one type.
+fn rule(commit_type: Str, k: clogdoc.ClogKind, hidden: Bool) -> ClogRule
+    ClogRule { commit_type: commit_type, kind: k, hidden: hidden }
 
 // A defensible default, and every choice in it is arguable.
 //
@@ -217,11 +464,44 @@ pub fn entry_of(c: ClogCommit) -> Str []
 //     println("${list.len(clogconv.default_map().rules)}")
 // ```
 pub fn default_map() -> ClogMap []
-    todo("changelog-nv.clogconv.default_map")
+    var rules = no_rules()
+    list.push(rules, rule("feat", ClogAdded, false))
+    list.push(rules, rule("fix", ClogFixed, false))
+    list.push(rules, rule("perf", ClogChanged, false))
+    list.push(rules, rule("refactor", ClogChanged, false))
+    list.push(rules, rule("revert", ClogRemoved, false))
+    list.push(rules, rule("security", ClogSecurity, false))
+    list.push(rules, rule("deprecate", ClogDeprecated, false))
+    list.push(rules, rule("chore", ClogChanged, true))
+    list.push(rules, rule("ci", ClogChanged, true))
+    list.push(rules, rule("build", ClogChanged, true))
+    list.push(rules, rule("test", ClogChanged, true))
+    list.push(rules, rule("style", ClogChanged, true))
+    list.push(rules, rule("docs", ClogChanged, true))
+    ClogMap { rules: rules, fallback: None, breaking_is_changed: true }
 
 // A map with one type's rule set, replacing any rule for that type.
 pub fn with_rule(m: ClogMap, commit_type: Str, k: clogdoc.ClogKind, hidden: Bool) -> ClogMap []
-    todo("changelog-nv.clogconv.with_rule")
+    let wanted = str.lower(commit_type)
+    var out = no_rules()
+    var replaced = false
+    for r in m.rules
+        if str.lower(r.commit_type) == wanted
+            list.push(out, rule(commit_type, k, hidden))
+            replaced = true
+        else
+            list.push(out, r)
+    if not replaced
+        list.push(out, rule(commit_type, k, hidden))
+    ClogMap { rules: out, fallback: m.fallback, breaking_is_changed: m.breaking_is_changed }
+
+// The rule a type has, or `None`.
+fn rule_for(m: ClogMap, commit_type: Str) -> ?ClogRule
+    let wanted = str.lower(commit_type)
+    for r in m.rules
+        if str.lower(r.commit_type) == wanted
+            return Some(r)
+    None
 
 // Where a commit goes, or `None` when it goes nowhere.
 //
@@ -229,11 +509,24 @@ pub fn with_rule(m: ClogMap, commit_type: Str, k: clogdoc.ClogKind, hidden: Bool
 // no fallback.  A breaking commit answers `ClogChanged` when the map
 // says so, whatever its type maps to.
 pub fn kind_of(m: ClogMap, c: ClogCommit) -> ?clogdoc.ClogKind []
-    todo("changelog-nv.clogconv.kind_of")
+    if not is_conventional(c)
+        return None
+    let found = rule_for(m, c.commit_type)
+    match found
+        Some(r) =>
+            if r.hidden
+                return None
+        None    =>
+            ()
+    if c.breaking and m.breaking_is_changed
+        return Some(ClogChanged)
+    match found
+        Some(r) => Some(r.kind)
+        None    => m.fallback
 
 // Whether a map has a rule for a type.
 pub fn has_rule(m: ClogMap, commit_type: Str) -> Bool []
-    todo("changelog-nv.clogconv.has_rule")
+    rule_for(m, commit_type) != None
 
 // The types a list of commits uses that the map says nothing about.
 //
@@ -243,8 +536,28 @@ pub fn has_rule(m: ClogMap, commit_type: Str) -> Bool []
 // changelog is written.  Each type appears once, in the order first
 // seen.
 pub fn unmapped_types(m: ClogMap, commits: [ClogCommit]) -> [Str] []
-    todo("changelog-nv.clogconv.unmapped_types")
+    var out: [Str] = []
+    for c in commits
+        if not is_conventional(c)
+            continue
+        if has_rule(m, c.commit_type)
+            continue
+        var seen = false
+        for t in out
+            if t == c.commit_type
+                seen = true
+        if not seen
+            list.push(out, c.commit_type)
+    out
 
 // The commits a map would put in a kind, in the order given.
 pub fn commits_for(m: ClogMap, commits: [ClogCommit], k: clogdoc.ClogKind) -> [ClogCommit] []
-    todo("changelog-nv.clogconv.commits_for")
+    var out: [ClogCommit] = []
+    for c in commits
+        match kind_of(m, c)
+            Some(known) =>
+                if known == k
+                    list.push(out, c)
+            None        =>
+                ()
+    out

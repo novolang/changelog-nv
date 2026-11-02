@@ -1,8 +1,6 @@
 // clogbump.nv — the next version, and the rule below 1.0 that changes
 // the answer.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE DERIVATION.  Over a range of commits: any breaking change is a
 // MAJOR bump, any `feat` is a MINOR bump, any `fix` is a PATCH bump,
 // and nothing at all is no bump.  The largest wins.
@@ -30,6 +28,7 @@
 // says so.  `bump_at_least` is how a caller that knows something this
 // module cannot raises the answer.
 
+use std.str
 use clogconv
 use semver
 
@@ -57,11 +56,23 @@ pub enum ClogBump
 //     println("${clogbump.bump_of(cs, clogconv.default_map()) == ClogMinor}")
 // ```
 pub fn bump_of(commits: [clogconv.ClogCommit], m: clogconv.ClogMap) -> ClogBump []
-    todo("changelog-nv.clogbump.bump_of")
+    var out = ClogNoBump
+    for c in commits
+        out = bump_at_least(out, bump_of_commit(c, m))
+    out
 
 // The bump one commit implies.
 pub fn bump_of_commit(c: clogconv.ClogCommit, m: clogconv.ClogMap) -> ClogBump []
-    todo("changelog-nv.clogbump.bump_of_commit")
+    // A break first, and before the map has a say: `BREAKING CHANGE:` is
+    // a break whatever the type is, and a map that hides the type is a
+    // decision about where a commit goes in a changelog, not about
+    // whether a consumer must upgrade carefully.
+    if clogconv.is_breaking(c)
+        return ClogMajor
+    match clogconv.kind_of(m, c)
+        Some(ClogAdded) => ClogMinor
+        Some(_)         => ClogPatch
+        None            => ClogNoBump
 
 // The next version, under the pre-1.0 rule.
 //
@@ -91,7 +102,10 @@ pub fn bump_of_commit(c: clogconv.ClogCommit, m: clogconv.ClogMap) -> ClogBump [
 // ```
 pub fn next_version(current: semver.Version, commits: [clogconv.ClogCommit],
                     m: clogconv.ClogMap) -> semver.Version []
-    todo("changelog-nv.clogbump.next_version")
+    var b = bump_of(commits, m)
+    if is_pre_1_0(current)
+        b = down_one(b)
+    apply_bump(current, b)
 
 // The next version from a bump the caller already has.
 //
@@ -99,7 +113,46 @@ pub fn next_version(current: semver.Version, commits: [clogconv.ClogCommit],
 // a release script honouring a `--minor` flag, or one that knows about
 // a break no commit message mentions.
 pub fn apply_bump(current: semver.Version, b: ClogBump) -> semver.Version []
-    todo("changelog-nv.clogbump.apply_bump")
+    // A CLAMP, NOT A LADDER, and the difference is the caller.  A
+    // caller that decided the bump itself is already speaking the
+    // version's own vocabulary: `ClogMinor` on a `0.4.2` is how the
+    // pre-1.0 rule names a break, and it moves the minor number.  What
+    // a `0.x` package cannot be handed is `ClogMajor`, which the rule
+    // turns into that same minor move — so a release script that knows
+    // about a break no commit message mentions can ask for the break and
+    // still get a `0.x` answer.  The ladder is `next_version`'s job:
+    // there the bumps come from commit types, which know nothing about
+    // the rule, so it shifts them one place down before arriving here.
+    var moving = b
+    if is_pre_1_0(current) and b == ClogMajor
+        moving = ClogMinor
+    let suffixed = current.pre != "" or current.build != ""
+    if moving == ClogPatch and suffixed
+        // The suffix drop IS the patch move: the next version of
+        // `1.2.3-rc.1` is `1.2.3`, not `1.2.4`, because `1.2.3` has not
+        // been released yet.
+        return version_of(current.major, current.minor, current.patch)
+    // `ClogNoBump` is answered by the match rather than by an early
+    // exit above it: the two spellings give the same three numbers, and
+    // the one left is the arm no test could have reached.
+    match moving
+        ClogNoBump => version_of(current.major, current.minor, current.patch)
+        ClogPatch  => version_of(current.major, current.minor, current.patch + 1)
+        ClogMinor  => version_of(current.major, current.minor + 1, 0)
+        ClogMajor  => version_of(current.major + 1, 0, 0)
+
+// A version with no suffix on it.  Every version this module answers
+// with is a release rather than a prerelease of one.
+fn version_of(major: Int, minor: Int, patch: Int) -> semver.Version
+    Version { major: major, minor: minor, patch: patch, pre: "", build: "" }
+
+// One place down the ladder, for the bumps a commit range produces
+// against a version below 1.0.0.
+fn down_one(b: ClogBump) -> ClogBump
+    match b
+        ClogMajor => ClogMinor
+        ClogMinor => ClogPatch
+        other     => other
 
 // The larger of two bumps.
 //
@@ -109,15 +162,40 @@ pub fn apply_bump(current: semver.Version, b: ClogBump) -> semver.Version []
 // `docs/publishing.md` § Choosing the version names as a break with
 // every signature identical.
 pub fn bump_at_least(a: ClogBump, b: ClogBump) -> ClogBump []
-    todo("changelog-nv.clogbump.bump_at_least")
+    if weight(b) > weight(a)
+        return b
+    a
+
+// How far up the ladder a bump is.  A number rather than a nested
+// match, so `bump_at_least` is one comparison and the order lives in
+// one place.
+fn weight(b: ClogBump) -> Int
+    match b
+        ClogNoBump => 0
+        ClogPatch  => 1
+        ClogMinor  => 2
+        ClogMajor  => 3
 
 // A bump's name: `none`, `patch`, `minor`, `major`.
 pub fn bump_name(b: ClogBump) -> Str []
-    todo("changelog-nv.clogbump.bump_name")
+    match b
+        ClogNoBump => "none"
+        ClogPatch  => "patch"
+        ClogMinor  => "minor"
+        ClogMajor  => "major"
 
 // A bump from its name, or `None`.
 pub fn bump_from_name(s: Str) -> ?ClogBump []
-    todo("changelog-nv.clogbump.bump_from_name")
+    let name = str.lower(str.trim(s))
+    if name == "none"
+        return Some(ClogNoBump)
+    if name == "patch"
+        return Some(ClogPatch)
+    if name == "minor"
+        return Some(ClogMinor)
+    if name == "major"
+        return Some(ClogMajor)
+    None
 
 // Whether a version is below 1.0.0, and therefore under the rule that
 // changes the answer.
@@ -125,14 +203,18 @@ pub fn bump_from_name(s: Str) -> ?ClogBump []
 // Published because a tool explaining its own derivation to a person
 // has to be able to say which rule it applied.
 pub fn is_pre_1_0(v: semver.Version) -> Bool []
-    todo("changelog-nv.clogbump.is_pre_1_0")
+    v.major == 0
 
 // The commits in a range that force a break.
 //
 // What a release note's "why is this a major" line is built from, and
 // what a person reviewing a derived version reads before accepting it.
 pub fn breaking_commits(commits: [clogconv.ClogCommit]) -> [clogconv.ClogCommit] []
-    todo("changelog-nv.clogbump.breaking_commits")
+    var out: [clogconv.ClogCommit] = []
+    for c in commits
+        if clogconv.is_breaking(c)
+            list.push(out, c)
+    out
 
 // Whether a version follows another under the publish rules: greater,
 // and not skipping a number a reader would expect.
@@ -143,4 +225,15 @@ pub fn breaking_commits(commits: [clogconv.ClogCommit]) -> [clogconv.ClogCommit]
 // `novo pkg publish`'s own MONOTONIC refusal is the first half of this;
 // the skip is the half that has no refusal and wants one.
 pub fn follows(previous: semver.Version, next: semver.Version) -> Bool []
-    todo("changelog-nv.clogbump.follows")
+    if semver.compare(previous, next) >= 0
+        return false
+    if next.major == previous.major and next.minor == previous.minor and next.patch == previous.patch
+        // The same three numbers, and the version being published is the
+        // greater one — so `previous` was a prerelease of it.  Finalising
+        // a prerelease is the one move that adds no number.
+        return previous.pre != ""
+    if next.major != previous.major
+        return next.major == previous.major + 1 and next.minor == 0 and next.patch == 0
+    if next.minor != previous.minor
+        return next.minor == previous.minor + 1 and next.patch == 0
+    next.patch == previous.patch + 1

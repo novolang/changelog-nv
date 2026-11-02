@@ -1,8 +1,6 @@
 // clogdoc.nv — the load-bearing interface: Unreleased is a release with
 // no version.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE IDEA.  Keep a Changelog says a document opens with an
 // `## [Unreleased]` section and that a release is cut by giving that
 // section a version and a date.  Almost every tool models the two as
@@ -40,10 +38,15 @@
 // carries an inline code span or a pull-request link survives, because
 // nothing here reads inside it.
 
+use std.list
+use std.str
 use clogerr
 use mdparse
+use mdparse.{ MdLimits, MdOptions }
+use mdtree
 use semver
 use civil
+use iso8601
 
 // One of Keep a Changelog's six kinds.
 //
@@ -64,9 +67,12 @@ pub enum ClogKind
 
 // One bullet under a kind.
 //
-// `text` is a byte range into the document, so the author's own
-// markup survives a round trip untouched.  `clogdoc.entry_text` is how
-// it becomes a string.
+// `start` and `end` are a byte range into the document, so the
+// author's own markup survives a round trip untouched.
+// `clogdoc.entry_text` is how it becomes a string.  `text` carries the
+// same words for an entry that was never in a document — one built from
+// a commit by `clogrender.release_from_commits`, where there are no
+// bytes to point at.
 pub struct ClogEntry
     start: Int
     end: Int
@@ -75,11 +81,20 @@ pub struct ClogEntry
     // under a heading of its own is a changelog whose shape a renderer
     // has to reproduce.
     depth: Int
+    // The entry's own words, for an entry that came from a commit
+    // rather than from a document.  Empty for one `parse` read, whose
+    // text is the range above.
+    text: Str
 
 // One kind's section of one release.
 pub struct ClogSection
     kind: ClogKind
     entries: [ClogEntry]
+    // Where the section's `###` heading begins, so a finding about the
+    // section names its own line rather than its release's, and
+    // `clogdoc.add_entry` can splice a new heading into the standard's
+    // order.  Zero for a section that was built rather than read.
+    at: Int
 
 // One release, or the Unreleased section.
 //
@@ -89,10 +104,19 @@ pub struct ClogSection
 pub struct ClogRelease
     // `None` for the Unreleased section.
     version: ?semver.Version
+    // The version as the heading wrote it, brackets off: `1.2.3`,
+    // `Unreleased`.  Kept because `version: None` alone does not say
+    // which of the two it is, and because a finding quotes what the
+    // document says rather than what this package made of it.
+    version_text: Str
     // The release date.  `None` for Unreleased, and also for a released
     // section whose heading carried no date — which is a fault
     // `clogcheck` reports rather than a reason to refuse the document.
     date: ?civil.CivilDate
+    // The date as the heading wrote it, or the empty string.  Kept for
+    // the same reason `version_text` is: a date that does not parse is
+    // a finding whose message quotes the text.
+    date_text: Str
     // Whether the heading carried a `[YANKED]` marker.  Keep a
     // Changelog 1.1's own notation, and worth a field because a
     // consumer choosing a version to upgrade to must not pick one.
@@ -144,6 +168,432 @@ pub struct ClogLink
     // The URL.
     url: Str
 
+// ── The internals ────────────────────────────────────────────────────
+
+// An offset brought inside a string, so a slice never runs off either
+// end.  Every range this module slices with came out of the document,
+// and a caller edits the document between a parse and a read.
+fn clamped(at: Int, n: Int) -> Int
+    if at < 0
+        return 0
+    if at > n
+        return n
+    at
+
+// The offset of the newline that ends the line `at` falls on, or the
+// end of the string when that line is the last and unterminated.
+fn line_end(src: Str, at: Int) -> Int
+    let n = str.len(src)
+    var i = clamped(at, n)
+    while i < n
+        if str.byte_at_or(src, i, 0) == '\n'
+            return i
+        i = i + 1
+    n
+
+// The offset just past the line `at` falls on, the newline included.
+fn after_line(src: Str, at: Int) -> Int
+    let stop = line_end(src, at)
+    if stop < str.len(src)
+        return stop + 1
+    stop
+
+// The end of the run `[i, e)`, with its trailing spaces and tabs off.
+fn trimmed_end(src: Str, i: Int, e: Int) -> Int
+    var out = e
+    while out > i
+        let b = str.byte_at_or(src, out - 1, 0)
+        if b == ' ' or b == '\t' or b == '\r'
+            out = out - 1
+        else
+            break
+    out
+
+// The start of the line an offset falls on, from the line table.
+fn line_start(stops: [Int], at: Int) -> Int
+    var best = 0
+    for s in stops
+        if s <= at
+            best = s
+    best
+
+// The text a heading carries: the `#`s off, the spaces after them off,
+// and a closing run of `#`s off with them, because `## Added ##` is the
+// heading `Added`.  A setext heading has no `#`s at all, and its text
+// is its own first line.
+fn heading_body(src: Str, start: Int) -> (Int, Int)
+    let stop = line_end(src, start)
+    var i = clamped(start, str.len(src))
+    var hashes = 0
+    while i < stop and str.byte_at_or(src, i, 0) == '#'
+        hashes = hashes + 1
+        i = i + 1
+    if hashes == 0
+        return (i, trimmed_end(src, i, stop))
+    while i < stop and (str.byte_at_or(src, i, 0) == ' ' or str.byte_at_or(src, i, 0) == '\t')
+        i = i + 1
+    var e = trimmed_end(src, i, stop)
+    if e > i and str.byte_at_or(src, e - 1, 0) == '#'
+        var k = e
+        while k > i and str.byte_at_or(src, k - 1, 0) == '#'
+            k = k - 1
+        let before = trimmed_end(src, i, k)
+        if before < k
+            e = before
+    (i, e)
+
+// The index of the first space or tab, or -1.
+fn first_space(s: Str) -> Int
+    var i = 0
+    let n = str.len(s)
+    while i < n
+        let b = str.byte_at_or(s, i, 0)
+        if b == ' ' or b == '\t'
+            return i
+        i = i + 1
+    -1
+
+// The text after a separator a version heading writes between the
+// version and the date: a hyphen, an em dash or an en dash.
+//
+// This package's own examples write `## [1.2.3] - 2026-09-11` and this
+// repository's changelogs write `## 0.1.0 — 2026-10-12`.  Both are one
+// heading to a reader, and a parser that knew only the first would
+// report a bad version for every file in the tree it was pointed at.
+fn strip_lead_dash(s: Str) -> Str
+    if str.starts_with(s, "-")
+        return str.trim(str.slice(s, 1, str.len(s)))
+    if str.starts_with(s, "—")
+        return str.trim(str.slice(s, str.len("—"), str.len(s)))
+    if str.starts_with(s, "–")
+        return str.trim(str.slice(s, str.len("–"), str.len(s)))
+    s
+
+// A level-2 heading's own text, split into the version text, the date
+// text and a `[YANKED]` marker.
+//
+// The brackets are not part of the version: `## [1.2.3]` and `## 1.2.3`
+// name the same version, and the reference form is the standard's
+// because the foot of the file carries the comparison URL.  A heading
+// whose version is not a version — `## Unreleased`, `## 1.2.x` — keeps
+// its text here and answers `None` from `semver.parse`, which is the
+// reading `clogcheck` reports rather than a reason to refuse the file.
+fn split_heading(body: Str) -> (Str, Str, Bool)
+    let text = str.trim(body)
+    var version_text = ""
+    var rest = ""
+    if str.starts_with(text, "[")
+        match str.index(text, "]")
+            Some(i) =>
+                version_text = str.slice(text, 1, i)
+                rest = str.slice(text, i + 1, str.len(text))
+            None    =>
+                version_text = str.slice(text, 1, str.len(text))
+    else
+        let cut = first_space(text)
+        if cut < 0
+            version_text = text
+        else
+            version_text = str.slice(text, 0, cut)
+            rest = str.slice(text, cut, str.len(text))
+    var yanked = false
+    var tail = str.trim(rest)
+    if str.ends_with(str.upper(tail), "[YANKED]")
+        yanked = true
+        tail = str.trim(str.slice(tail, 0, str.len(tail) - 8))
+    (str.trim(version_text), strip_lead_dash(tail), yanked)
+
+// The date a heading wrote, or `None` when the text is not one.
+//
+// Not an error: a date that does not parse is `clogcheck`'s finding,
+// and it is calendar-nv's parser that produces it rather than a guess
+// made here.
+fn date_of(text: Str) -> ?civil.CivilDate
+    let wanted = str.trim(text)
+    if str.len(wanted) == 0
+        return None
+    match iso8601.parse_date(wanted)
+        Ok(d)  => Some(d)
+        Err(_) => None
+
+// A heading's level, or 0 when the node is not a heading.
+fn level_of(k: mdtree.MdNodeKind) -> Int
+    match k
+        NodeContainer(TagHeading(level, _)) => level
+        _                                   => 0
+
+// Whether a node is a list, an item or a paragraph.  Three questions
+// rather than one, because the walk asks them in three places.
+fn is_list(k: mdtree.MdNodeKind) -> Bool
+    match k
+        NodeContainer(TagList(_, _)) => true
+        _                            => false
+
+fn is_item(k: mdtree.MdNodeKind) -> Bool
+    match k
+        NodeContainer(TagItem) => true
+        // cov: skip — every node this is asked about is a child of a
+        // list, and a list's children are items; the arm is what keeps
+        // the match total.
+        _                      => false
+
+fn is_paragraph(k: mdtree.MdNodeKind) -> Bool
+    match k
+        NodeContainer(TagParagraph) => true
+        _                           => false
+
+// A paragraph's end without the newline that closes its last line.
+fn text_end(src: Str, end: Int) -> Int
+    var out = clamped(end, str.len(src))
+    if out > 0 and str.byte_at_or(src, out - 1, 0) == '\n'
+        out = out - 1
+    if out > 0 and str.byte_at_or(src, out - 1, 0) == '\r'
+        out = out - 1
+    out
+
+// The node at an index.  `mdtree.node` answers an optional because an
+// index is a number; every index this module passes came out of
+// `mdtree.children` a line earlier, so the absent case is not reachable
+// and is spelled once here rather than at each of the three walks.
+fn node_at(tree: mdtree.MdDoc, index: Int) -> mdtree.MdNode
+    mdtree.node(tree, index)!
+
+// One bullet: its first paragraph, which is where its text is, and how
+// deeply the list it sits in nested.
+//
+// A bullet with nothing after its marker — a bare `-` — has no
+// paragraph at all, and answers an empty range at the marker, which is
+// where `clogcheck` reports it.
+fn item_entry(tree: mdtree.MdDoc, item: Int, depth: Int) -> ClogEntry
+    var start = 0
+    var end = 0
+    var found = false
+    for c in mdtree.children(tree, item)
+        let node = node_at(tree, c)
+        if not found and is_paragraph(node.kind)
+            found = true
+            start = node.span.start
+            end = text_end(tree.source, node.span.end)
+    if not found
+        let node = node_at(tree, item)
+        start = node.span.start
+        end = start
+    ClogEntry { start: start, end: end, depth: depth, text: "" }
+
+// Every bullet a list holds, in document order: each bullet, then the
+// sublist a bullet carries.
+//
+// The recursion is the whole reason `depth` is on an entry — a
+// changelog that groups its entries under a sub-heading groups them as
+// a sublist, and a renderer that flattened one would lose the grouping.
+fn collect_entries(tree: mdtree.MdDoc, items: Int, depth: Int, var out: [ClogEntry])
+    for c in mdtree.children(tree, items)
+        let node = node_at(tree, c)
+        if not is_item(node.kind)
+            // cov: skip — the same invariant one level down: a list's
+            // children are items, so the walk never skips one.
+            continue
+        list.push(out, item_entry(tree, c, depth))
+        for inner in mdtree.children(tree, c)
+            let child = node_at(tree, inner)
+            if is_list(child.kind)
+                collect_entries(tree, inner, depth + 1, var out)
+
+// A section, from the parts the walk has been collecting.
+fn section_value(k: ClogKind, at: Int, entries: [ClogEntry]) -> ClogSection
+    ClogSection { kind: k, entries: entries, at: at }
+
+// A release, from the parts the walk has been collecting.
+fn release_value(version: ?semver.Version, version_text: Str, date: ?civil.CivilDate,
+                 date_text: Str, yanked: Bool, sections: [ClogSection], pre_start: Int,
+                 pre_end: Int, head: Int, section_end: Int) -> ClogRelease
+    ClogRelease { version: version, version_text: version_text, date: date, date_text: date_text,
+                  yanked: yanked, sections: sections, preamble_start: pre_start,
+                  preamble_end: pre_end, heading_start: head, section_end: section_end }
+
+// The URL a definition names: everything after the `]` and the `:`, up
+// to the whitespace that ends it or the `>` of an angle-bracketed form.
+fn link_url(src: Str, label_end: Int) -> Str
+    let n = str.len(src)
+    var i = label_end
+    if i < n and str.byte_at_or(src, i, 0) == ']'
+        i = i + 1
+    while i < n and (str.byte_at_or(src, i, 0) == ' ' or str.byte_at_or(src, i, 0) == '\t')
+        // cov: skip — a definition's colon follows its closing bracket
+        // directly; the parser reports no definition with whitespace
+        // before the colon, so this skip is never taken.
+        i = i + 1
+    if i < n and str.byte_at_or(src, i, 0) == ':'
+        i = i + 1
+    while i < n and (str.byte_at_or(src, i, 0) == ' ' or str.byte_at_or(src, i, 0) == '\t')
+        i = i + 1
+    if i < n and str.byte_at_or(src, i, 0) == '<'
+        match str.index_from(src, ">", i)
+            Some(j) =>
+                return str.slice(src, i + 1, j)
+            None    =>
+                // cov: skip — the parser reports only definitions whose
+                // bracketed destination is closed, so there is no `>`
+                // left to be missing.
+                return str.slice(src, i, n)
+    var e = i
+    while e < n
+        let b = str.byte_at_or(src, e, 0)
+        if b == ' ' or b == '\t' or b == '\n' or b == '\r'
+            break
+        e = e + 1
+    str.slice(src, i, e)
+
+// The link definitions of a document, from the parser's own list.
+//
+// A reference definition is taken off the paragraph it opens, so it
+// leaves no node in the tree and this is the only place the definitions
+// are visible.  The label range is what is between the brackets.
+fn link_values(src: Str, defs: [mdparse.MdRange]) -> [ClogLink]
+    var out: [ClogLink] = []
+    for d in defs
+        list.push(out, ClogLink { label: str.slice(src, d.start, d.end),
+                                  url: link_url(src, d.end) })
+    out
+
+// The key a label is matched by: leading and trailing whitespace off,
+// and case-folded, which is what `[STRASSE]` and `[strasse]` being one
+// label means.  A definition is looked up by version text, and this is
+// what keeps `[Unreleased]` and `[unreleased]` one definition.
+fn label_key(s: Str) -> Str
+    str.lower(str.trim(s))
+
+// The markdown options `parse` reads with: strict CommonMark, and the
+// nesting bound `clogerr.default_depth` publishes.
+//
+// One bound is lowered and the rest are CommonMark's.  The two structs
+// are built with bare literals because a qualified one — `mdparse.MdOptions { … }` —
+// is a parse error; the selective `use` above puts the names in scope.
+fn parse_options() -> mdparse.MdOptions
+    let base = mdparse.commonmark_options()
+    let limits = MdLimits { max_nesting: clogerr.default_depth(),
+                            max_reference_definitions: base.limits.max_reference_definitions,
+                            max_delimiters: base.limits.max_delimiters }
+    MdOptions { tables: base.tables, strikethrough: base.strikethrough,
+                task_lists: base.task_lists, footnotes: base.footnotes,
+                autolinks: base.autolinks, heading_anchors: base.heading_anchors,
+                smart_punctuation: base.smart_punctuation, limits: limits }
+
+// `src` with `text` spliced in at `at`.
+fn splice(src: Str, at: Int, text: Str) -> Str
+    let cut = clamped(at, str.len(src))
+    str.slice(src, 0, cut) + text + str.slice(src, cut, str.len(src))
+
+// `src` with the bytes `[at, stop)` replaced by `text`.
+fn replace_span(src: Str, at: Int, stop: Int, text: Str) -> Str
+    let n = str.len(src)
+    let lo = clamped(at, n)
+    let hi = clamped(stop, n)
+    if hi <= lo
+        // cov: skip — the span is one reference definition's own line,
+        // whose end is after its start, so the empty span cannot occur.
+        return splice(src, lo, text)
+    str.slice(src, 0, lo) + text + str.slice(src, hi, n)
+
+// The newlines a block spliced in at `at` needs in front of it to stand
+// as a block of its own: none when a blank line is already there, two
+// to end an unterminated line and leave a blank one, one otherwise.
+fn lead_break(src: Str, at: Int) -> Str
+    let n = str.len(src)
+    if at <= 0 or at > n
+        return ""
+    if str.byte_at_or(src, at - 1, 0) != '\n'
+        return "\n\n"
+    if at >= 2 and str.byte_at_or(src, at - 2, 0) == '\n'
+        return ""
+    "\n"
+
+// The heading `promote` writes, in the same bytes
+// `clogrender.heading(Some(v), Some(when), false)` writes.
+//
+// Spelled out here rather than called, because `clogrender`'s own
+// signatures name this module's types and a `use clogrender` from this
+// module is refused as a cycle.  The two spellings must agree, and the
+// supplementary suite pins them equal — `civiltest` is not optional
+// here, it is what keeps one format from becoming two.
+fn promoted_heading(v: semver.Version, when: civil.CivilDate) -> Str
+    "## [${v.text()}] - ${iso8601.format_date(when)}"
+
+// A URL that named one version, rewritten to name another.  The empty
+// string when it named neither, so a caller adds no definition rather
+// than a wrong one.
+fn rewrite_version(url: Str, prev: semver.Version, next: semver.Version) -> Str
+    let tagged = str.replace(url, "v" + prev.text(), "v" + next.text())
+    if tagged != url
+        return tagged
+    let bare = str.replace(url, prev.text(), next.text())
+    if bare != url
+        return bare
+    ""
+
+// The definition URL a release being cut should carry.
+//
+// The convention, and the reason the definitions are at the foot at
+// all: `[Unreleased]: …/compare/v1.2.0...HEAD` becomes
+// `[1.3.0]: …/compare/v1.2.0...v1.3.0` — the range the new release
+// closes.  A file that spells its URLs some other way is rewritten by
+// the version it names, and a file with no definition to start from
+// gets none, because a wrong link is worse than a missing one.
+//
+// `prev` IS AN ARGUMENT rather than a lookup, and `d` is already the
+// CUT document: the release just written is the newest one in it, so
+// asking `d` for its latest version answers `v`, every rewrite below
+// becomes `rewrite_version(url, v, v)` — the identity — and both of the
+// non-`HEAD` spellings this function exists for silently produce no
+// definition at all.  The caller knows which version was newest before
+// the cut, and it is the only one that does.
+fn url_for(d: ClogDoc, v: semver.Version, prev: ?semver.Version) -> Str
+    match link_of(d, "Unreleased")
+        Some(l) =>
+            let head = str.replace(l.url, "HEAD", "v" + v.text())
+            if head != l.url
+                return head
+            match prev
+                Some(p) =>
+                    return rewrite_version(l.url, p, v)
+                None    =>
+                    return ""
+        None    =>
+            ()
+    match prev
+        Some(p) =>
+            match link_of(d, p.text())
+                Some(l) =>
+                    return rewrite_version(l.url, p, v)
+                None    => ()
+        None    =>
+            ()
+    ""
+
+// Where a new release section goes: above the newest release, or at the
+// end of a document that has none.
+fn first_release_at(d: ClogDoc) -> Int
+    for r in d.releases
+        return r.heading_start
+    str.len(d.source)
+
+// The document `empty_doc` is: the title, Keep a Changelog's own
+// preamble as one paragraph, and an empty Unreleased section.
+//
+// One paragraph rather than the standard file's two, because the model
+// holds one paragraph of preamble and a scaffold whose own text the
+// model would drop is a scaffold that does not round-trip.
+fn scaffold() -> Str
+    let lines = ["# Changelog",
+                 "",
+                 "All notable changes to this project will be documented in this file.",
+                 "The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),",
+                 "and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).",
+                 "",
+                 "## [Unreleased]",
+                 ""]
+    str.join(lines, "\n")
+
 // ── Parsing ──────────────────────────────────────────────────────────
 
 // Read a CHANGELOG.md.
@@ -164,7 +614,7 @@ pub struct ClogLink
 //         Err(_) => println("not a changelog")
 // ```
 pub fn parse(text: Str) -> Result<ClogDoc, clogerr.ClogError> []
-    todo("changelog-nv.clogdoc.parse")
+    parse_with(text, parse_options())
 
 // Read a CHANGELOG.md under markdown options the caller chose.
 //
@@ -181,7 +631,134 @@ pub fn parse(text: Str) -> Result<ClogDoc, clogerr.ClogError> []
 // nothing a changelog uses and a changelog arrives from a package
 // tarball, which is input from outside.
 pub fn parse_with(text: Str, options: mdparse.MdOptions) -> Result<ClogDoc, clogerr.ClogError> []
-    todo("changelog-nv.clogdoc.parse_with")
+    let tree = mdtree.build_with(text, options)
+    if tree.truncated
+        return Err(ClogTooDeep(0, options.limits.max_nesting))
+    // The definitions are not nodes — a reference definition is taken
+    // off the paragraph it opens and leaves none — so the walk needs the
+    // parser for them, and for the line table `position_of` counts with.
+    let p = mdparse.parser_with(text, options)
+    let defs = mdparse.reference_definitions(p)
+    let stops = mdparse.line_starts(p)
+    let last = str.len(text)
+    var defs_at = last
+    if list.len(defs) > 0
+        let first = defs[0]
+        defs_at = line_start(stops, first.start - 1)
+
+    var title_start = 0
+    var title_end = 0
+    var have_title = false
+    var doc_pre_start = 0
+    var doc_pre_end = 0
+    var have_doc_pre = false
+
+    var releases: [ClogRelease] = []
+    var open = false
+    var r_head = 0
+    var r_version: ?semver.Version = None
+    var r_version_text = ""
+    var r_date: ?civil.CivilDate = None
+    var r_date_text = ""
+    var r_yanked = false
+    var r_pre_start = 0
+    var r_pre_end = 0
+    var r_has_pre = false
+    var r_sections: [ClogSection] = []
+    // The section being collected.  `sec_open` rather than an optional
+    // kind, because every question asked of it is "is there one" and an
+    // optional that is only ever tested against `None` is a Bool under
+    // a longer name.
+    var sec_open = false
+    var sec_kind = ClogAdded
+    var sec_at = 0
+    var sec_entries: [ClogEntry] = []
+
+    for child in mdtree.children(tree, 0)
+        let node = node_at(tree, child)
+        let level = level_of(node.kind)
+        if level == 1
+            if not have_title
+                have_title = true
+                let body = heading_body(text, node.span.start)
+                title_start = body.0
+                title_end = body.1
+            continue
+        if level == 2
+            if open
+                if sec_open
+                    list.push(r_sections, section_value(sec_kind, sec_at, sec_entries))
+                list.push(releases, release_value(r_version, r_version_text, r_date, r_date_text,
+                                                  r_yanked, r_sections, r_pre_start, r_pre_end,
+                                                  r_head, node.span.start))
+            open = true
+            r_head = node.span.start
+            let body = heading_body(text, node.span.start)
+            let parts = split_heading(str.slice(text, body.0, body.1))
+            r_version_text = parts.0
+            r_date_text = parts.1
+            r_yanked = parts.2
+            r_version = semver.parse(r_version_text)
+            r_date = date_of(r_date_text)
+            r_pre_start = 0
+            r_pre_end = 0
+            r_has_pre = false
+            r_sections = []
+            sec_open = false
+            sec_kind = ClogAdded
+            sec_at = 0
+            sec_entries = []
+            continue
+        if level == 3
+            if open
+                if sec_open
+                    list.push(r_sections, section_value(sec_kind, sec_at, sec_entries))
+                    sec_open = false
+                    sec_entries = []
+                // An unknown heading opens no section, so the bullets
+                // under it belong to no kind and are dropped.  That is
+                // `clogcheck`'s `ClogUnknownKind` reported rather than a
+                // seventh kind invented; see the module header.
+                match kind_from_name(mdtree.inner_text(tree, child))
+                    Some(k) =>
+                        sec_kind = k
+                        sec_at = node.span.start
+                        sec_open = true
+                        sec_entries = []
+                    None    =>
+                        ()
+            continue
+        if is_list(node.kind)
+            if open and sec_open
+                collect_entries(tree, child, 0, var sec_entries)
+            continue
+        if is_paragraph(node.kind)
+            if open
+                if not r_has_pre and not sec_open and list.len(r_sections) == 0
+                    r_has_pre = true
+                    r_pre_start = node.span.start
+                    r_pre_end = text_end(text, node.span.end)
+            elif have_title and not have_doc_pre
+                have_doc_pre = true
+                doc_pre_start = node.span.start
+                doc_pre_end = text_end(text, node.span.end)
+            continue
+
+    if open
+        if sec_open
+            list.push(r_sections, section_value(sec_kind, sec_at, sec_entries))
+        // The last release ends where the definitions begin, so a
+        // release sliced out of the document carries its own notes and
+        // not the file's link block.
+        var stop = last
+        if defs_at > r_head
+            stop = defs_at
+        list.push(releases, release_value(r_version, r_version_text, r_date, r_date_text, r_yanked,
+                                          r_sections, r_pre_start, r_pre_end, r_head, stop))
+
+    Ok(ClogDoc { source: text, title_start: title_start, title_end: title_end,
+                 preamble_start: doc_pre_start, preamble_end: doc_pre_end,
+                 releases: releases, links: link_values(text, defs) })
 
 // The 1-based line and column of a byte offset in a document.
 //
@@ -190,14 +767,25 @@ pub fn parse_with(text: Str, options: mdparse.MdOptions) -> Result<ClogDoc, clog
 // caller that is about to print one, rather than carried on every
 // value.
 pub fn position_of(d: ClogDoc, at: Int) -> (Int, Int) []
-    todo("changelog-nv.clogdoc.position_of")
+    var line = 1
+    var col = 1
+    var i = 0
+    let stop = clamped(at, str.len(d.source))
+    while i < stop
+        if str.byte_at_or(d.source, i, 0) == '\n'
+            line = line + 1
+            col = 1
+        else
+            col = col + 1
+        i = i + 1
+    (line, col)
 
 // An empty document with a title and Keep a Changelog's own preamble.
 //
 // What a tool scaffolding a new package writes, so that every
 // changelog in a registry opens the same way.
 pub fn empty_doc() -> ClogDoc []
-    todo("changelog-nv.clogdoc.empty_doc")
+    parse(scaffold())!
 
 // ── Reading ──────────────────────────────────────────────────────────
 
@@ -206,11 +794,21 @@ pub fn empty_doc() -> ClogDoc []
 // The call `novo pkg publish` makes first: a release with nothing in
 // its Unreleased section is a release whose notes nobody wrote.
 pub fn unreleased(d: ClogDoc) -> ?ClogRelease []
-    todo("changelog-nv.clogdoc.unreleased")
+    for r in d.releases
+        if is_unreleased(r)
+            return Some(r)
+    None
 
 // The release carrying a version, or `None`.
 pub fn release_of(d: ClogDoc, v: semver.Version) -> ?ClogRelease []
-    todo("changelog-nv.clogdoc.release_of")
+    for r in d.releases
+        match r.version
+            Some(seen) =>
+                if semver.compare(seen, v) == 0
+                    return Some(r)
+            None       =>
+                ()
+    None
 
 // The newest released version in the document, or `None` when every
 // section is Unreleased.
@@ -218,21 +816,39 @@ pub fn release_of(d: ClogDoc, v: semver.Version) -> ?ClogRelease []
 // What `clogbump.next_version` needs as its starting point, and what a
 // publish compares against the version being cut.
 pub fn latest_version(d: ClogDoc) -> ?semver.Version []
-    todo("changelog-nv.clogdoc.latest_version")
+    for r in d.releases
+        match r.version
+            Some(seen) =>
+                return Some(seen)
+            None       => ()
+    None
 
 // Every version in the document, in the order it wrote them.
 pub fn versions(d: ClogDoc) -> [semver.Version] []
-    todo("changelog-nv.clogdoc.versions")
+    var out: [semver.Version] = []
+    for r in d.releases
+        match r.version
+            Some(seen) =>
+                list.push(out, seen)
+            None       =>
+                ()
+    out
 
 // One release's section of a kind, or `None`.
 pub fn section_of(r: ClogRelease, k: ClogKind) -> ?ClogSection []
-    todo("changelog-nv.clogdoc.section_of")
+    for s in r.sections
+        if s.kind == k
+            return Some(s)
+    None
 
 // How many entries a release carries, across every kind.
 //
 // The number a publish checks against zero.
 pub fn entry_count(r: ClogRelease) -> Int []
-    todo("changelog-nv.clogdoc.entry_count")
+    var n = 0
+    for s in r.sections
+        n = n + list.len(s.entries)
+    n
 
 // Whether a release has no entries at all.
 //
@@ -240,33 +856,52 @@ pub fn entry_count(r: ClogRelease) -> Int []
 // Unreleased section is empty" is the question a publish asks and it
 // deserves a name.
 pub fn is_empty(r: ClogRelease) -> Bool []
-    todo("changelog-nv.clogdoc.is_empty")
+    entry_count(r) == 0
 
 // Whether a release is the Unreleased section.
+//
+// The version text is what decides it: `version: None` alone covers a
+// heading whose version does not parse — `## [1.2.x]` — and calling
+// that Unreleased would hide the one fault a publish most needs to
+// see.
 pub fn is_unreleased(r: ClogRelease) -> Bool []
-    todo("changelog-nv.clogdoc.is_unreleased")
+    if r.version != None
+        return false
+    str.lower(str.trim(r.version_text)) == "unreleased"
 
 // One entry's text, as the author wrote it.
 //
 // The bullet marker and the indentation are not part of it; everything
 // after them is, markup and links included.
 pub fn entry_text(d: ClogDoc, e: ClogEntry) -> Str []
-    todo("changelog-nv.clogdoc.entry_text")
+    if str.len(e.text) > 0
+        return e.text
+    let start = clamped(e.start, str.len(d.source))
+    let stop = clamped(e.end, str.len(d.source))
+    if stop <= start
+        return ""
+    str.slice(d.source, start, stop)
 
 // Every entry of a release, in document order, as text.
 //
 // The convenience a consumer rendering release notes wants, so it does
 // not walk six sections to build one list.
 pub fn entry_texts(d: ClogDoc, r: ClogRelease) -> [Str] []
-    todo("changelog-nv.clogdoc.entry_texts")
+    var out: [Str] = []
+    for s in r.sections
+        for e in s.entries
+            list.push(out, entry_text(d, e))
+    out
 
 // The document's title, or the empty string.
 pub fn title(d: ClogDoc) -> Str []
-    todo("changelog-nv.clogdoc.title")
+    if d.title_end <= d.title_start
+        return ""
+    str.slice(d.source, d.title_start, d.title_end)
 
 // The text between the title and the first release.
 pub fn preamble(d: ClogDoc) -> Str []
-    todo("changelog-nv.clogdoc.preamble")
+    str.trim(str.slice(d.source, d.preamble_start, d.preamble_end))
 
 // One release's own section of the document, verbatim.
 //
@@ -274,11 +909,20 @@ pub fn preamble(d: ClogDoc) -> Str []
 // page shows and what a tool extracting "the notes for 1.2.3" wants,
 // and it is a slice rather than a render, so nothing is reformatted.
 pub fn release_text(d: ClogDoc, r: ClogRelease) -> Str []
-    todo("changelog-nv.clogdoc.release_text")
+    let n = str.len(d.source)
+    let start = clamped(r.heading_start, n)
+    let stop = clamped(r.section_end, n)
+    if stop <= start
+        return ""
+    str.slice(d.source, start, stop)
 
 // The link definition with a label, or `None`.
 pub fn link_of(d: ClogDoc, label: Str) -> ?ClogLink []
-    todo("changelog-nv.clogdoc.link_of")
+    let wanted = label_key(label)
+    for l in d.links
+        if label_key(l.label) == wanted
+            return Some(l)
+    None
 
 // ── The six kinds ────────────────────────────────────────────────────
 
@@ -292,7 +936,13 @@ pub fn link_of(d: ClogDoc, label: Str) -> ?ClogLink []
 //     println(clogdoc.kind_name(ClogSecurity))
 // ```
 pub fn kind_name(k: ClogKind) -> Str []
-    todo("changelog-nv.clogdoc.kind_name")
+    match k
+        ClogAdded      => "Added"
+        ClogChanged    => "Changed"
+        ClogDeprecated => "Deprecated"
+        ClogRemoved    => "Removed"
+        ClogFixed      => "Fixed"
+        ClogSecurity   => "Security"
 
 // A kind from its heading text, or `None`.
 //
@@ -301,7 +951,20 @@ pub fn kind_name(k: ClogKind) -> Str []
 // which is what makes `### Performance` a `clogcheck` finding rather
 // than a seventh kind.
 pub fn kind_from_name(s: Str) -> ?ClogKind []
-    todo("changelog-nv.clogdoc.kind_from_name")
+    let name = str.lower(str.trim(s))
+    if name == "added"
+        return Some(ClogAdded)
+    if name == "changed"
+        return Some(ClogChanged)
+    if name == "deprecated"
+        return Some(ClogDeprecated)
+    if name == "removed"
+        return Some(ClogRemoved)
+    if name == "fixed"
+        return Some(ClogFixed)
+    if name == "security"
+        return Some(ClogSecurity)
+    None
 
 // The six kinds in the standard's own order.
 //
@@ -309,11 +972,17 @@ pub fn kind_from_name(s: Str) -> ?ClogKind []
 // list rather than six constants, because every caller that wants them
 // wants them in order.
 pub fn kinds() -> [ClogKind] []
-    todo("changelog-nv.clogdoc.kinds")
+    [ClogAdded, ClogChanged, ClogDeprecated, ClogRemoved, ClogFixed, ClogSecurity]
 
 // Where a kind sits in the standard's order, from 0 to 5.
 pub fn kind_order(k: ClogKind) -> Int []
-    todo("changelog-nv.clogdoc.kind_order")
+    match k
+        ClogAdded      => 0
+        ClogChanged    => 1
+        ClogDeprecated => 2
+        ClogRemoved    => 3
+        ClogFixed      => 4
+        ClogSecurity   => 5
 
 // ── Editing ──────────────────────────────────────────────────────────
 //
@@ -356,7 +1025,61 @@ pub fn kind_order(k: ClogKind) -> Int []
 // ```
 pub fn promote(d: ClogDoc, v: semver.Version,
                when: civil.CivilDate) -> Result<ClogDoc, clogerr.ClogError> []
-    todo("changelog-nv.clogdoc.promote")
+    var head = 0
+    var body_end = 0
+    match unreleased(d)
+        None    =>
+            return Err(ClogNothingToPromote)
+        Some(u) =>
+            if is_empty(u)
+                return Err(ClogUnreleasedEmpty)
+            head = u.heading_start
+            body_end = u.section_end
+    var taken = false
+    var after = ""
+    for r in d.releases
+        match r.version
+            Some(seen) =>
+                if not taken and semver.compare(seen, v) >= 0
+                    taken = true
+                    after = r.version_text
+            None       =>
+                ()
+    if taken
+        return Err(ClogVersionNotNewer(v.text(), after))
+    // A SPLICE, NOT A RE-RENDER.  The Unreleased heading line becomes a
+    // fresh Unreleased heading and the new version's heading, and
+    // everything between that line and the end of the section is copied
+    // byte for byte — so every bullet, every nested list and every code
+    // fence in the pending section arrives at the release unread, and
+    // every byte of the rest of the file is where it was.
+    let src = d.source
+    let n = str.len(src)
+    let start = clamped(head, n)
+    let stop = clamped(body_end, n)
+    let kept = str.slice(src, 0, start)
+    let body = str.slice(src, after_line(src, start), stop)
+    let tail = str.slice(src, stop, n)
+    let next = kept + "## [Unreleased]\n\n" + promoted_heading(v, when) + "\n" + body + tail
+    let again = parse(next)!
+    // The version that was newest BEFORE the cut, read off `d`: `again`
+    // already carries the release being cut, so it would answer `v`.
+    let made = url_for(again, v, latest_version(d))
+    if str.len(made) == 0
+        return Ok(again)
+    Ok(set_link(again, v.text(), made))
+
+// The newline a bullet spliced in after a file's last line needs in
+// front of it when that line was never terminated.
+//
+// A file whose last byte is not a newline has no start of a next line
+// to splice at, so the splice lands at the end of the file and the
+// bullet would continue the line above it — two entries in one, the
+// first of them silent.
+fn bullet_break(src: Str, at: Int) -> Str
+    if at > 0 and at <= str.len(src) and str.byte_at_or(src, at - 1, 0) != '\n'
+        return "\n"
+    ""
 
 // Add an entry under a kind of the Unreleased section.
 //
@@ -365,7 +1088,45 @@ pub fn promote(d: ClogDoc, v: semver.Version,
 // absent, in the standard's order, so a document never acquires a
 // section in the wrong place.
 pub fn add_entry(d: ClogDoc, k: ClogKind, text: Str) -> Result<ClogDoc, clogerr.ClogError> []
-    todo("changelog-nv.clogdoc.add_entry")
+    let entry = str.trim(text)
+    if str.len(entry) == 0
+        return Err(ClogEmptyEntryText)
+    let src = d.source
+    let bullet = "- " + entry + "\n"
+    let block = "### " + kind_name(k) + "\n\n" + bullet + "\n"
+    var pending_head = -1
+    var pending_end = -1
+    var same_at = -1
+    var same_stop = -1
+    var same_has = false
+    var before_at = -1
+    match unreleased(d)
+        None    =>
+            ()
+        Some(u) =>
+            pending_head = u.heading_start
+            pending_end = u.section_end
+            for s in u.sections
+                if s.kind == k
+                    same_at = s.at
+                    if list.len(s.entries) > 0
+                        let last = s.entries[list.len(s.entries) - 1]
+                        same_stop = after_line(src, last.end)
+                        same_has = true
+                    else
+                        same_stop = after_line(src, s.at)
+                if kind_order(s.kind) > kind_order(k) and (before_at < 0 or s.at < before_at)
+                    before_at = s.at
+    if same_at >= 0 and same_has
+        return parse(splice(src, same_stop, bullet_break(src, same_stop) + bullet))
+    if same_at >= 0
+        return parse(splice(src, same_stop, "\n" + bullet))
+    if before_at >= 0
+        return parse(splice(src, before_at, lead_break(src, before_at) + block))
+    if pending_head >= 0
+        return parse(splice(src, pending_end, lead_break(src, pending_end) + block))
+    let at = first_release_at(d)
+    parse(splice(src, at, lead_break(src, at) + "## [Unreleased]\n\n" + block))
 
 // Set a link definition, replacing any of the same label.
 //
@@ -373,4 +1134,19 @@ pub fn add_entry(d: ClogDoc, k: ClogKind, text: Str) -> Result<ClogDoc, clogerr.
 // lives.  `promote` calls it; a caller whose forge spells a comparison
 // URL differently calls it itself, which is why it is public.
 pub fn set_link(d: ClogDoc, label: Str, url: Str) -> ClogDoc []
-    todo("changelog-nv.clogdoc.set_link")
+    let src = d.source
+    let p = mdparse.parser_with(src, parse_options())
+    let defs = mdparse.reference_definitions(p)
+    let wanted = label_key(label)
+    var at = -1
+    var stop = -1
+    for r in defs
+        if at < 0
+            let seen = str.slice(src, r.start, r.end)
+            if label_key(seen) == wanted
+                at = r.start - 1
+                stop = after_line(src, at)
+    let line = "[" + label + "]: " + url + "\n"
+    if at >= 0
+        return parse(replace_span(src, at, stop, line))!
+    parse(src + lead_break(src, str.len(src)) + line)!

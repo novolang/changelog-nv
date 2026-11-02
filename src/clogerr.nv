@@ -1,8 +1,6 @@
 // clogerr.nv — the short list of things that are not a changelog at
 // all.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THIS LIST IS DELIBERATELY SHORT, and that is the design.  Almost
 // everything wrong with a CHANGELOG.md is a `clogcheck.ClogIssue`: a
 // missing title, a release with no date, sections in the wrong order,
@@ -14,6 +12,8 @@
 // What is left here is the two cases where there is nothing to hand
 // back at all, and the three that belong to an EDIT rather than to a
 // read.
+
+use mdparse
 
 // Why a document could not be read, or an edit could not be made.
 pub enum ClogError
@@ -41,6 +41,26 @@ pub enum ClogError
     // `add_entry` with an entry that is empty or only whitespace.
     ClogEmptyEntryText
 
+// What an error says, as the sentence `message` answers with.
+//
+// The offset is deliberately NOT in the sentence: it is a field of the
+// value, and a caller renders `file:line:col` from it in whatever shape
+// its own diagnostic output uses.
+fn describe(e: ClogError) -> Str
+    match e
+        ClogNotMarkdown(_, why)              =>
+            "the text is not markdown this package can walk: ${why}"
+        ClogTooDeep(_, limit)                =>
+            "the document nests deeper than the walker follows, which is ${limit} levels"
+        ClogNothingToPromote                 =>
+            "the document has no Unreleased section, so there is nothing to promote"
+        ClogUnreleasedEmpty                  =>
+            "the Unreleased section holds no entries, so there is nothing to promote"
+        ClogVersionNotNewer(cutting, latest) =>
+            "version ${cutting} is not greater than ${latest}, which the document already has"
+        ClogEmptyEntryText                   =>
+            "an entry must carry text"
+
 // `ClogError` is an `Error`, which is what lets
 // `Result<ClogDoc, ClogError>` exist at all (SPEC § 3.4) and what makes
 // `!` propagate one out of a caller with an error type of its own.
@@ -49,12 +69,15 @@ impl Error for ClogError
     // state.  The offset is in the value and not in the sentence, so a
     // caller renders `file:line:col` in its own diagnostic shape.
     fn message(self) -> Str
-        todo("changelog-nv.ClogError.message")
+        describe(self)
 
 // The byte offset an error refers to, or -1 for the four that refer to
 // no place in the document.
 pub fn error_at(e: ClogError) -> Int []
-    todo("changelog-nv.clogerr.error_at")
+    match e
+        ClogNotMarkdown(at, _) => at
+        ClogTooDeep(at, _)     => at
+        _                      => -1
 
 // Whether an error is about reading a document rather than editing
 // one.
@@ -63,12 +86,18 @@ pub fn error_at(e: ClogError) -> Int []
 // changelog, and an edit failure means the call asked for something the
 // document cannot do.
 pub fn is_parse_error(e: ClogError) -> Bool []
-    todo("changelog-nv.clogerr.is_parse_error")
+    match e
+        ClogNotMarkdown(_, _) => true
+        ClogTooDeep(_, _)     => true
+        _                     => false
 
-// `<file>: <message>`, or `<file>:<line>:<col>: <message>` when the
-// error has a position and the caller supplies the document.
+// `<file>: <message>`.
 //
-// `file` is the caller's — this package never opened anything.
+// `file` is the caller's — this package never opened anything.  The
+// position form (`<file>:<line>:<col>: <message>`) needs the document
+// the offset indexes, which this call does not have; a caller holding
+// one computes the position with `clogcheck.issue_position` or
+// `clogdoc.position_of` and writes its own diagnostic line.
 //
 // ```novo
 // use clogerr
@@ -77,7 +106,7 @@ pub fn is_parse_error(e: ClogError) -> Bool []
 //     println(clogerr.render(ClogUnreleasedEmpty, "CHANGELOG.md"))
 // ```
 pub fn render(e: ClogError, file: Str) -> Str []
-    todo("changelog-nv.clogerr.render")
+    "${file}: ${describe(e)}"
 
 // How deep `clogdoc.parse` will follow a document before refusing.
 //
@@ -85,4 +114,4 @@ pub fn render(e: ClogError, file: Str) -> Str []
 // builds its options, published so a caller passing its own options
 // through `clogdoc.parse_with` knows what it is replacing.
 pub fn default_depth() -> Int []
-    todo("changelog-nv.clogerr.default_depth")
+    mdparse.default_limits().max_nesting

@@ -1,19 +1,6 @@
 // clogconv_tests.nv — Conventional Commits, and the mapping that is a
 // value.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: changelog-nv.<module>.<fn>`.
-//
-// THE ASSERTION THIS SUITE EXISTS FOR: `unmapped_types` reports a type
-// the map says nothing about. A library that hard-coded a mapping drops
-// a project's `perf:` commits with no error and no warning — just a
-// section that never appears — and this is the call that makes the drop
-// visible before the changelog is written.
-//
-// THE VECTORS are the Conventional Commits specification's own
-// examples, including the two that regular-expression implementations
-// get wrong: `BREAKING CHANGE:` as a footer token containing a space,
-// and a body paragraph whose last line contains a colon.
 
 use std.test
 use std.list

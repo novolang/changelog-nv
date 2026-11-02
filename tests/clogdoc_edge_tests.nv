@@ -1,0 +1,863 @@
+
+// clogdoc_edge_tests.nv — a real changelog from this tree, and a
+// release that must not lose a byte of it.
+//
+// A SUPPLEMENTARY SUITE, and the stem says so: the four suites beside
+// this one are the oracle and are not edited.  What this one adds is
+// the case the oracle cannot state — `../lsm-nv/CHANGELOG.md` itself,
+// embedded verbatim below, because the publish shard runs these suites
+// in a tree that holds this package alone and a test that opened that
+// path would fail there.
+//
+// THE TWO PROPERTIES IT PINS.  First, `parse(document(parse(text)))`
+// equals `parse(text)` for a file another package in this repository
+// wrote: em-dash dated headings, a `### Known` heading outside the six,
+// bullets with no kind heading over them, multi-line bullets.  A parser
+// that round-trips only the shapes its own author wrote has not been
+// tried against anything.  Second, `promote` is a SPLICE: every byte of
+// the pending section — nested bullets and fenced code included —
+// arrives at the release untouched, every other byte of the file stays
+// where it was, and the whole growth is the two headings and one link
+// line the release adds.  A line-based split loses the fence; a
+// re-render loses the `### Known` section and the file's spacing.  This
+// suite is what says the splice does neither.
+
+use std.list
+use std.str
+use std.test
+use semver
+use civil
+use clogcheck
+use clogconv
+use clogdoc
+use clogerr
+use clogrender
+
+// A version, or a version that will fail loudly.
+fn v(text: Str) -> semver.Version
+    semver.parse(text) ?? Version { major: 0, minor: 0, patch: 0, pre: "", build: "" }
+
+// Everything after the line the offset `at` falls on.
+//
+// What a splice has to leave alone, read as bytes because `clogdoc`
+// keeps offsets and the newline is the caller's to find.
+fn tail_after_line(src: Str, at: Int) -> Str
+    match str.index_from(src, "\n", at)
+        Some(i) => str.slice(src, i + 1, str.len(src))
+        None    => ""
+
+// A document's releases by version text, so two documents can be
+// compared without comparing a list of lists.
+fn version_texts(d: clogdoc.ClogDoc) -> Str
+    var out: [Str] = []
+    for r in d.releases
+        list.push(out, r.version_text)
+    str.join(out, ",")
+
+// Everything a release holds, as one string.
+fn entry_texts_of(d: clogdoc.ClogDoc, r: clogdoc.ClogRelease) -> Str
+    str.join(clogdoc.entry_texts(d, r), "\n")
+
+// The release at an index, or the one handed in when there is none —
+// two documents being walked in step.
+fn release_at(d: clogdoc.ClogDoc, i: Int, fallback: clogdoc.ClogRelease) -> clogdoc.ClogRelease
+    list.get(d.releases, i, fallback)
+
+// The `###` headings the checker reports that are not one of the six,
+// comma-joined.
+fn unknown_headings(is: [clogcheck.ClogIssue]) -> Str
+    var out: [Str] = []
+    for i in is
+        match i
+            ClogUnknownKind(_, heading) => list.push(out, heading)
+            _                           => ()
+    str.join(out, ",")
+
+// The releases the checker reports as carrying nothing, comma-joined.
+fn empty_releases(is: [clogcheck.ClogIssue]) -> Str
+    var out: [Str] = []
+    for i in is
+        match i
+            ClogEmptyRelease(_, version) => list.push(out, version)
+            _                            => ()
+    str.join(out, ",")
+
+// The versions the checker reports as not parsing, comma-joined.
+fn bad_versions(is: [clogcheck.ClogIssue]) -> Str
+    var out: [Str] = []
+    for i in is
+        match i
+            ClogBadVersion(_, text) => list.push(out, text)
+            _                       => ()
+    str.join(out, ",")
+
+// The dates the checker reports as not parsing, comma-joined.
+fn bad_dates(is: [clogcheck.ClogIssue]) -> Str
+    var out: [Str] = []
+    for i in is
+        match i
+            ClogBadDate(_, text) => list.push(out, text)
+            _                    => ()
+    str.join(out, ",")
+
+// The labels the checker reports as link references with no definition.
+fn dangling_links(is: [clogcheck.ClogIssue]) -> Str
+    var out: [Str] = []
+    for i in is
+        match i
+            ClogDanglingLink(_, label) => list.push(out, label)
+            _                          => ()
+    str.join(out, ",")
+
+// The labels the checker reports as definitions nothing refers to.
+fn unused_links(is: [clogcheck.ClogIssue]) -> Str
+    var out: [Str] = []
+    for i in is
+        match i
+            ClogUnusedLink(_, label) => list.push(out, label)
+            _                        => ()
+    str.join(out, ",")
+
+// `../lsm-nv/CHANGELOG.md`, verbatim, embedded rather than read: the
+// publish shard runs this suite where that path does not exist.  Em
+// dashes, double quotes, indented continuation lines and the file's
+// final newline are all as the file has them.
+fn real_file() -> Str
+    let lines = ["# Changelog",
+                 "",
+                 "All notable changes to lsm-nv are recorded here. The format is",
+                 "[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this",
+                 "package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)",
+                 "with the pre-1.0 rule that a breaking change bumps the MINOR number.",
+                 "",
+                 "## 0.1.0 — 2026-10-11",
+                 "",
+                 "Every body under `src/` is written, so the package is a merge tree",
+                 "rather than a description of one.  `stability` moves from `draft` to",
+                 "`\"experimental\"`, the manifest floor is novo 0.20.2, the description",
+                 "loses its interface-only tail, and the five suite headers lose their",
+                 "red-on-purpose note.",
+                 "",
+                 "### Added",
+                 "",
+                 "- `tests/lsm_edge_tests.nv` — 20 tests over inputs no writer produces",
+                 "  and no caller can ask for: a negative length that arrives as a fault",
+                 "  rather than a length, a block whose restart array points outside it,",
+                 "  a footer and an index built by hand, a damaged log header and a torn",
+                 "  record, a batch that runs out halfway, an entry after the block that",
+                 "  held it closed, and a value one byte over the limit.",
+                 "- `lsmsst.LsmWriter` carries `block_at` and `last_seq`: where the open",
+                 "  block starts, and the sequence of the entry added last, which is what",
+                 "  refuses a second version of one key at a sequence that is not lower.",
+                 "- `lsmmerge.LsmMerge` carries `last_seq`, `emitted_count` and",
+                 "  `dropped_count`: the sequence the last emitted entry carried, and the",
+                 "  two totals a compaction reports without walking its own output.",
+                 "",
+                 "### Changed",
+                 "",
+                 "- **One assertion in `lsmmem_tests` was unsatisfiable and is",
+                 "  repaired.**  `separator(\"applic\", \"apply\")` answers `\"applj\"`, five",
+                 "  bytes, and the case compared that against the *second* key — also",
+                 "  five bytes — so it asked whether 5 < 5.  The case's own name is \"it",
+                 "  is shorter than the longer of them\", and `\"applic\"` is the longer at",
+                 "  six bytes, so the assertion now names the first key.  The bytes it",
+                 "  runs on are unchanged, as is every other assertion in the case.  The",
+                 "  comment above the fixture named `\"application\"` where the fixture",
+                 "  holds its first six bytes, and now names the bytes that are there.",
+                 "  The name settled which side was wrong, which is the test that",
+                 "  separates this from a judgement call — the fourth edit of its kind in",
+                 "  this directory, recorded in `ORACLE-EDITS.md` class 1.",
+                 "- **Twenty-nine `== false` comparisons across the five suites are",
+                 "  spelled `not`.**  The 0.20.2 linter raises `redundant-bool` on each",
+                 "  and suggests exactly that rewrite, which is the same predicate.  All",
+                 "  twenty-nine are pre-existing — `lsmmem` 8, `lsmwal` 8, `lsmlevel` 6,",
+                 "  `lsmmerge` 5 and `lsmsst` 2, the same counts at the same lines at",
+                 "  `HEAD` — and no assertion's meaning changed.",
+                 "",
+                 "### Known",
+                 "",
+                 "- Seventeen lines under `src/` are arms no input reaches, each with a",
+                 "  `cov: skip` marker naming its reason: a clamp for an options value no",
+                 "  caller builds, a bounds check the caller already made, an error arm",
+                 "  on a function with no failure path, and the merge's two indices that",
+                 "  cannot be outside its sources.",
+                 "- `lsmmem.get` reads the memtable's entry list through its own field",
+                 "  on every step rather than through a `let`-bound name.  A shape that",
+                 "  bound the list and answered an element of the binding answered a",
+                 "  corrupted entry on a later call, and it is filed against the",
+                 "  toolchain with both probes and the A/B comparison that showed it.",
+                 "  Restoring the binding on novo 0.20.2 reproduced nothing — the probes",
+                 "  and every suite answer the same either way — and the filing says so.",
+                 "",
+                 "## 0.0.3 — 2026-09-25",
+                 "",
+                 "The package builds with novo 0.11.  Every body is still `todo()`.",
+                 "",
+                 "- The lock file moves crc-nv 0.1.4 to 0.1.5, leb128-nv 0.1.5 to 0.1.7,",
+                 "  varint-nv 0.1.4 to 0.1.6 and zigzag-nv 0.1.4 to 0.1.5.  leb128-nv",
+                 "  0.1.5 and varint-nv 0.1.4 write into lists through names that are not",
+                 "  declared `var`, which novo 0.11 refuses (E2038), so this package did",
+                 "  not build with novo 0.11 against them.  No requirement in the manifest",
+                 "  changed.",
+                 "",
+                 "## 0.0.2 — 2026-09-15",
+                 "",
+                 "- README rewritten to the package README style guide (docs/writing-a-readme.md).",
+                 "- `LsmFault` now declares the `impl Error` its own `Result` positions",
+                 "  require.  `Result<T, E>` has carried the bound `E: Error` since SPEC",
+                 "  § 3.4, and the compiler enforced it only when `E` was declared in the",
+                 "  module that named it — so `Result<_, lsmerror.LsmFault>` was accepted",
+                 "  across modules with no impl anywhere.  The impl is the signature this",
+                 "  package always meant; nothing else about the interface changed.",
+                 "",
+                 "## 0.0.1 — 2026-09-11",
+                 "",
+                 "The **interface**: every signature and every effect row, and no bodies.",
+                 "`stability = \"draft\"`, and the release is recorded `implemented = false`.",
+                 "",
+                 "### Added",
+                 "",
+                 "- `lsmmem` — `LsmEntry` with a sequence and a kind, `compare_entries`",
+                 "  (the package's one comparator), the memtable as a sorted value,",
+                 "  `LsmRange` inclusive at both ends, and `separator` / `prefix_end`,",
+                 "  the two key computations an index and a prefix scan need.",
+                 "- `lsmsst` — the LevelDB table format: a writer that refuses an",
+                 "  out-of-order entry, a reader that answers `LsmNeedBytes` instead of",
+                 "  reading, block and range lookups, and `bloom_says_absent`, whose",
+                 "  name says which way the asymmetry goes.",
+                 "- `lsmwal` — a header with salts, records with a cumulative checksum",
+                 "  and the commit marker inside them, and a recovery that stops at a",
+                 "  torn tail and keeps everything committed before it.",
+                 "- `lsmlevel` — the manifest, `read_path`, the level budgets, and",
+                 "  `pick`, which answers a plan and runs nothing.",
+                 "- `lsmmerge` — a fed merge over sources in precedence order, with",
+                 "  `would_drop` published so the invisible decision is testable.",
+                 "- `lsmerror` — faults that name a block rather than a file, and",
+                 "  `ends_recovery`, which separates a torn log from a corrupt one.",
+                 "",
+                 "### Known",
+                 "",
+                 "- **The order is by key ascending, then by sequence DESCENDING**, and",
+                 "  it is one public function because every LSM correctness bug is that",
+                 "  comparator applied inconsistently somewhere.",
+                 "- **A tombstone may only be dropped at the bottom level**, and the",
+                 "  decision is `lsmlevel.plan_may_drop_tombstones`, passed to",
+                 "  `lsmmerge.merge` as an argument so the merge cannot decide it.",
+                 "- **The reader asks and the caller performs**, in byte ranges rather",
+                 "  than pages — deliberately a different type from btree-nv's",
+                 "  `PageRequest`, because a page and a range are different shapes.",
+                 "- **The merge is fed, not pulling**: a pulling iterator would need a",
+                 "  trait with an effect row, which a `core` function cannot call and",
+                 "  stay inside its budget.",
+                 "- **A torn tail and a stale generation end recovery and are not",
+                 "  corruption**; `ends_recovery` exists so treating them as corruption —",
+                 "  and losing every committed write in the log — cannot be written by",
+                 "  accident.",
+                 "- **Level 0 overlaps and every other level does not**, so its trigger",
+                 "  is a table count and theirs is bytes; `is_overlapping` is the",
+                 "  predicate and `read_path` answers the consult order.",
+                 "- **A compaction planner answers a plan and runs nothing**, which is",
+                 "  what makes a policy testable without a file, a thread or a clock.",
+                 "- **The WAL shape is pager-nv's and the dependency is not**: pager-nv",
+                 "  is `host`, so the three decisions are named in `lsmwal`'s module",
+                 "  comment rather than imported.",
+                 "- **Two `core` dependencies**, crc-nv and varint-nv.",
+                 "- **No device claim**: a memtable is heap byte strings and a bloom",
+                 "  filter is more memory than a microcontroller has.",
+                 ""]
+    str.join(lines, "\n")
+
+// The release the promote suite cut, which a passing test must find.
+fn cut(d: clogdoc.ClogDoc) -> clogdoc.ClogRelease
+    match clogdoc.release_of(d, v("2.0.0"))
+        Some(r) => r
+        None    => released(d)
+
+// The pending section of a document that must have one.
+fn open_pending(d: clogdoc.ClogDoc) -> clogdoc.ClogRelease
+    match clogdoc.unreleased(d)
+        Some(u) => u
+        None    => released(d)
+
+// A release with nothing in it, so a fallback has something of the
+// right type to answer with.  Built rather than written as a struct
+// literal: a QUALIFIED literal is a parse error in novo (E1002), and a
+// selective import would bring the type into a suite whose only use for
+// it is this fallback — which a passing test never reaches, and which
+// makes every assertion about it fail rather than crash the run.
+fn built() -> clogdoc.ClogRelease
+    clogrender.release_from_commits([], clogconv.default_map(), None, None, false)
+
+// The first release of a document that must have one.
+fn released(d: clogdoc.ClogDoc) -> clogdoc.ClogRelease
+    list.get(d.releases, 0, built())
+
+// A pending section a line-based split cannot survive: a bullet that
+// continues on an indented line, a fenced block holding bytes that look
+// like headings, a nested bullet, and a second kind under it — plus a
+// released section and the two link definitions a rewrite has to move.
+fn pending() -> Str
+    let lines = ["# Changelog",
+                 "",
+                 "Pending changes live here.",
+                 "",
+                 "## [Unreleased]",
+                 "",
+                 "### Added",
+                 "",
+                 "- a bullet a naive split would cut in half,",
+                 "  continued on its own line, and here: `## [9.9.9] - 2030-01-01`",
+                 "- a bullet with a fenced block in it:",
+                 "",
+                 "  ```",
+                 "  ## [9.9.9] - 2030-01-01",
+                 "  ### Added",
+                 "  ```",
+                 "",
+                 "  - a nested bullet under the fence",
+                 "",
+                 "### Fixed",
+                 "",
+                 "- a fix",
+                 "",
+                 "## [1.5.0] - 2026-08-01",
+                 "",
+                 "### Added",
+                 "",
+                 "- the last release",
+                 "",
+                 "[Unreleased]: https://example.invalid/compare/v1.5.0...HEAD",
+                 "[1.5.0]: https://example.invalid/compare/v1.4.0...v1.5.0",
+                 ""]
+    str.join(lines, "\n")
+
+@test
+fn test_a_real_changelog_from_this_tree_round_trips() [io]
+    let text = real_file()
+    let d = clogdoc.parse(text)!
+
+    test.case("four releases, newest first, with the em-dash date this tree writes")
+    test.assert(list.len(d.releases) == 4)
+    test.assert(clogdoc.title(d) == "Changelog")
+    test.assert(clogdoc.latest_version(d) == Some(v("0.1.0")))
+    test.assert(str.starts_with(clogdoc.preamble(d), "All notable changes to lsm-nv"))
+
+    test.case("the date came out of calendar-nv rather than being kept as text")
+    match clogdoc.release_of(d, v("0.1.0"))
+        None    => test.assert(false)
+        Some(r) =>
+            // Bound rather than written inline: an inline `!`-unwrapped
+            // temporary leaks under 0.20.2's leak checker (measured, and
+            // filed), and a bound one does not.
+            let day = civil.date(2026, 10, 11)!
+            test.assert(r.date == Some(day))
+            test.assert(r.date_text == "2026-10-11")
+            test.assert(r.version_text == "0.1.0")
+            test.assert(not r.yanked)
+
+            test.case("the release's own paragraph belongs to the release")
+            test.assert(str.contains(clogdoc.release_text(d, r),
+                                     "Every body under `src/` is written"))
+
+            test.case("two of its three headings are kinds, and it has five entries")
+            match clogdoc.section_of(r, ClogAdded)
+                None    => test.assert(false)
+                Some(s) => test.assert(list.len(s.entries) == 3)
+            match clogdoc.section_of(r, ClogChanged)
+                None    => test.assert(false)
+                Some(s) => test.assert(list.len(s.entries) == 2)
+            test.assert(clogdoc.entry_count(r) == 5)
+
+    test.case("an old release's own headings, and one with none at all")
+    match clogdoc.release_of(d, v("0.0.1"))
+        None    => test.assert(false)
+        Some(r) =>
+            test.assert(list.len(r.sections) == 1)
+            test.assert(clogdoc.entry_count(r) == 6)
+    match clogdoc.release_of(d, v("0.0.3"))
+        None    => test.assert(false)
+        Some(r) =>
+            test.case("A RELEASE WITH BULLETS BUT NO KIND HEADING PARSES TO NOTHING")
+            test.assert(clogdoc.is_empty(r))
+            test.assert(str.contains(clogdoc.release_text(d, r), "novo 0.11"))
+
+    test.case("AND THE ROUND TRIP: parse(document(parse(text))) is parse(text)")
+    let again = clogdoc.parse(clogrender.document(d))!
+    test.assert(version_texts(again) == version_texts(d))
+    var same = true
+    var i = 0
+    for r in d.releases
+        if entry_texts_of(again, release_at(again, i, r)) != entry_texts_of(d, r)
+            same = false
+        i = i + 1
+    test.assert(same)
+
+    test.case("and the buffer the renderer measured is the buffer it filled")
+    test.assert(clogrender.document_len(again) == str.len(clogrender.document(again)))
+
+    test.case("the checker reads the same bytes and names what the parser dropped")
+    let issues = clogcheck.check(d)
+    test.assert(str.contains(unknown_headings(issues), "Known"))
+    test.assert(str.contains(empty_releases(issues), "0.0.3"))
+    test.assert(str.contains(empty_releases(issues), "0.0.2"))
+
+    test.case("and it carries no link definitions at all, so neither list has anything")
+    test.assert(list.len(d.links) == 0)
+    test.assert(unused_links(issues) == "")
+    test.assert(dangling_links(issues) == "")
+    test.assert(not clogcheck.is_conforming(d))
+
+@test
+fn test_a_version_heading_in_every_form_this_tree_writes() [io]
+    let lines = ["# Changelog",
+                 "",
+                 "## [Unreleased]",
+                 "",
+                 "### Added",
+                 "",
+                 "- a thing",
+                 "",
+                 "## [1.2.0] - 2026-08-01",
+                 "",
+                 "### Added",
+                 "",
+                 "- a thing",
+                 "",
+                 "## 1.3.0",
+                 "",
+                 "### Added",
+                 "",
+                 "- an undated heading, no brackets",
+                 "",
+                 "## 0.1.0 — 2026-10-12",
+                 "",
+                 "### Added",
+                 "",
+                 "- the em-dash form this repository writes",
+                 "",
+                 "## [1.1.0] - 2026-07-01 [YANKED]",
+                 "",
+                 "### Removed",
+                 "",
+                 "- something that should not have gone",
+                 "",
+                 "## [1.2.x] - 2026-06-01",
+                 "",
+                 "### Added",
+                 "",
+                 "- a version that does not parse",
+                 "",
+                 "## [1.0.0] - soon",
+                 "",
+                 "### Added",
+                 "",
+                 "- a date that does not parse",
+                 "",
+                 "[Unreleased]: https://example.invalid/compare/v1.3.0...HEAD",
+                 "[1.2.0]: https://example.invalid/compare/v1.1.0...v1.2.0",
+                 "[1.9.9]: https://example.invalid/compare/v1.8.0...v1.9.9",
+                 ""]
+    let d = clogdoc.parse(str.join(lines, "\n"))!
+
+    test.case("seven headings, and not one of them made the parser fault")
+    test.assert(list.len(d.releases) == 7)
+
+    test.case("`## [Unreleased]` is a release whose version is None")
+    match clogdoc.unreleased(d)
+        None    => test.assert(false)
+        Some(u) =>
+            test.assert(u.version_text == "Unreleased")
+            test.assert(u.date == None)
+
+    test.case("a bracketed version with a date: both halves read back")
+    match clogdoc.release_of(d, v("1.2.0"))
+        None    => test.assert(false)
+        Some(r) =>
+            let aug = civil.date(2026, 8, 1)!
+            test.assert(r.date == Some(aug))
+            test.assert(r.version_text == "1.2.0")
+
+    test.case("AN UNDATED VERSION IS A RELEASE WITH NO DATE, not a parse failure")
+    match clogdoc.release_of(d, v("1.3.0"))
+        None    => test.assert(false)
+        Some(r) =>
+            test.assert(r.date == None)
+            test.assert(r.date_text == "")
+            test.assert(r.version_text == "1.3.0")
+
+    test.case("and the em dash this tree writes is a date like any other")
+    match clogdoc.release_of(d, v("0.1.0"))
+        None    => test.assert(false)
+        Some(r) =>
+            let em_dash = civil.date(2026, 10, 12)!
+            test.assert(r.date == Some(em_dash))
+            test.assert(r.date_text == "2026-10-12")
+
+    test.case("`[YANKED]` is a field, because a consumer must not pick that version")
+    match clogdoc.release_of(d, v("1.1.0"))
+        None    => test.assert(false)
+        Some(r) => test.assert(r.yanked)
+
+    test.case("a heading that is not a version is a finding rather than a fault")
+    let issues = clogcheck.check(d)
+    test.assert(str.contains(bad_versions(issues), "1.2.x"))
+    test.assert(str.contains(bad_dates(issues), "soon"))
+    test.assert(str.contains(dangling_links(issues), "1.2.x"))
+
+    test.case("and the definition no heading refers to is the one reported unused")
+    test.assert(not str.contains(unused_links(issues), "Unreleased"))
+    test.assert(not str.contains(unused_links(issues), "1.2.0"))
+
+    test.case("AND A YANKED RELEASE RENDERS INTO A BUFFER SIZED FOR IT")
+    test.assert(clogrender.document_len(d) == str.len(clogrender.document(d)))
+    let again = clogdoc.parse(clogrender.document(d))!
+    test.assert(list.len(again.releases) == 7)
+    match clogdoc.release_of(again, v("1.1.0"))
+        None    => test.assert(false)
+        Some(r) =>
+            test.assert(r.yanked)
+            test.assert(str.starts_with(clogdoc.release_text(again, r), "## [1.1.0] - 2026-07-01 [YANKED]\n"))
+
+    test.case("three definitions are kept, and a heading referring to one counts as a use")
+    test.assert(list.len(d.links) == 3)
+    match clogdoc.link_of(d, "1.2.0")
+        None    => test.assert(false)
+        Some(l) => test.assert(l.url == "https://example.invalid/compare/v1.1.0...v1.2.0")
+    test.assert(unused_links(issues) == "1.9.9")
+
+@test
+fn test_promote_is_a_splice_and_loses_nothing() [io]
+    let d = clogdoc.parse(pending())!
+    let when = civil.date(2026, 12, 31)!
+    let d2 = clogdoc.promote(d, v("2.0.0"), when)!
+
+    test.case("the new heading is the renderer's own spelling, to the byte")
+    let new_heading = clogrender.heading(Some(v("2.0.0")), Some(when), false)
+    test.assert(new_heading == "## [2.0.0] - 2026-12-31")
+    let r2 = cut(d2)
+    test.assert(str.starts_with(clogdoc.release_text(d2, r2), new_heading))
+
+    test.case("every entry of the pending section is in the release, word for word")
+    let u = open_pending(d)
+    let texts = clogdoc.entry_texts(d, u)
+    let went = clogdoc.release_text(d2, r2)
+    var all = true
+    for t in texts
+        if not str.contains(went, t)
+            all = false
+    test.assert(all)
+    test.assert(clogdoc.entry_count(r2) == clogdoc.entry_count(u))
+
+    test.case("including the bytes a line-based split would cut in half")
+    test.assert(str.contains(went, "  continued on its own line, and here: `## [9.9.9] - 2030-01-01`"))
+    test.assert(str.contains(went, "  ```\n  ## [9.9.9] - 2030-01-01\n  ### Added\n  ```"))
+    test.assert(str.contains(went, "  - a nested bullet under the fence"))
+
+    test.case("AND THE REST OF THE FILE IS WHERE IT WAS, byte for byte")
+    let untouched = tail_after_line(d.source, u.heading_start)
+    test.assert(str.len(untouched) > 0)
+    test.assert(str.contains(d2.source, untouched))
+    test.assert(str.contains(d2.source, "# Changelog\n\nPending changes live here.\n"))
+    test.assert(str.contains(d2.source, "## [1.5.0] - 2026-08-01\n\n### Added\n\n- the last release\n"))
+    test.assert(str.contains(d2.source, "[1.5.0]: https://example.invalid/compare/v1.4.0...v1.5.0\n"))
+
+    test.case("the whole growth is the two headings and the one link line")
+    let link_line = "\n[2.0.0]: https://example.invalid/compare/v1.5.0...v2.0.0\n"
+    let grew = str.len("## [Unreleased]\n\n") + str.len(new_heading) + 1 + str.len(link_line)
+    test.assert(str.len(d2.source) == str.len(d.source) - str.len("## [Unreleased]\n") + grew)
+    test.assert(str.ends_with(d2.source, link_line))
+
+    test.case("`HEAD` became the version being cut, which is the whole convention")
+    match clogdoc.link_of(d2, "2.0.0")
+        None    => test.assert(false)
+        Some(l) => test.assert(l.url == "https://example.invalid/compare/v1.5.0...v2.0.0")
+
+    test.case("and a fresh empty Unreleased section is open above it")
+    match clogdoc.unreleased(d2)
+        None        => test.assert(false)
+        Some(open_) =>
+            test.assert(clogdoc.is_empty(open_))
+            test.assert(open_.heading_start < r2.heading_start)
+    test.assert(list.len(d2.releases) == 3)
+    test.assert(clogdoc.latest_version(d2) == Some(v("2.0.0")))
+
+@test
+fn test_the_date_is_an_argument_and_2035_is_a_test() [io]
+    let d = clogdoc.parse(pending())!
+    let far = civil.date(2035, 1, 2)!
+    let d2 = clogdoc.promote(d, v("2.0.0"), far)!
+
+    test.case("the exact rendered text, for a date no clock on this machine can answer")
+    test.assert(clogrender.heading(Some(v("2.0.0")), Some(far), false) == "## [2.0.0] - 2035-01-02")
+
+    match clogdoc.release_of(d2, v("2.0.0"))
+        None    => test.assert(false)
+        Some(r) =>
+            test.assert(r.date == Some(far))
+            test.assert(str.starts_with(clogdoc.release_text(d2, r), "## [2.0.0] - 2035-01-02\n"))
+
+    test.case("a heading that is not dated is not given a date by the renderer")
+    test.assert(clogrender.heading(Some(v("2.0.0")), None, false) == "## [2.0.0]")
+    test.assert(clogrender.heading(None, None, false) == "## [Unreleased]")
+    test.assert(clogrender.heading(None, None, true) == "## [Unreleased] [YANKED]")
+
+@test
+fn test_promote_refuses_before_it_writes() [io]
+    let day = civil.date(2026, 9, 11)!
+
+    test.case("a pending section with a kind heading and no bullets under it")
+    let headed = clogdoc.parse("# Changelog\n\n## [Unreleased]\n\n### Added\n\n## [1.0.0] - 2026-01-01\n\n### Added\n\n- a thing\n")!
+    match clogdoc.promote(headed, v("1.1.0"), day)
+        Ok(_)                    => test.assert(false)
+        Err(ClogUnreleasedEmpty) => test.assert(true)
+        Err(_)                   => test.assert(false)
+
+    test.case("and a pending section holding only a paragraph is the same thing")
+    let prose = clogdoc.parse("# Changelog\n\n## [Unreleased]\n\nWork in progress.\n\n## [1.0.0] - 2026-01-01\n\n### Added\n\n- a thing\n")!
+    match clogdoc.promote(prose, v("1.1.0"), day)
+        Ok(_)                    => test.assert(false)
+        Err(ClogUnreleasedEmpty) => test.assert(true)
+        Err(_)                   => test.assert(false)
+
+    test.case("a version the document already carries, and one below it")
+    let d = clogdoc.parse(pending())!
+    match clogdoc.promote(d, v("1.5.0"), day)
+        Ok(_)                          => test.assert(false)
+        Err(ClogVersionNotNewer(_, _)) => test.assert(true)
+        Err(_)                         => test.assert(false)
+    match clogdoc.promote(d, v("1.0.0"), day)
+        Ok(_)                          => test.assert(false)
+        Err(ClogVersionNotNewer(_, _)) => test.assert(true)
+        Err(_)                         => test.assert(false)
+
+    test.case("and a version above everything in it is cut")
+    match clogdoc.promote(d, v("1.5.1"), day)
+        Ok(_)  => test.assert(true)
+        Err(_) => test.assert(false)
+
+@test
+fn test_add_entry_opens_what_it_needs_in_the_standards_order() [io]
+    test.case("a document with no Unreleased section grows one, above the newest release")
+    let d = clogdoc.parse("# Changelog\n\n## [1.0.0] - 2026-01-01\n\n### Added\n\n- a thing\n")!
+    let d2 = clogdoc.add_entry(d, ClogFixed, "a fix nobody had a section for")!
+    match clogdoc.unreleased(d2)
+        None    => test.assert(false)
+        Some(u) =>
+            match clogdoc.section_of(u, ClogFixed)
+                None    => test.assert(false)
+                Some(s) =>
+                    test.assert(list.len(s.entries) == 1)
+                    test.assert(clogdoc.entry_text(d2, s.entries[0]) ==
+                                "a fix nobody had a section for")
+    test.assert(list.len(d2.releases) == 2)
+    test.assert(clogdoc.latest_version(d2) == Some(v("1.0.0")))
+    test.assert(str.len(d2.source) == str.len(d.source) + str.len("## [Unreleased]\n\n### Fixed\n\n- a fix nobody had a section for\n\n"))
+
+    test.case("a kind that belongs earlier is spliced in before one that belongs later")
+    let d3 = clogdoc.parse("# Changelog\n\n## [Unreleased]\n\n### Security\n\n- a hole\n\n## [1.0.0] - 2026-01-01\n\n### Added\n\n- a thing\n")!
+    let d4 = clogdoc.add_entry(d3, ClogAdded, "a new thing")!
+    match clogdoc.unreleased(d4)
+        None    => test.assert(false)
+        Some(u) =>
+            test.assert(list.len(u.sections) == 2)
+            test.assert(u.sections[0].kind == ClogAdded)
+            test.assert(u.sections[1].kind == ClogSecurity)
+            test.assert(clogdoc.entry_count(u) == 2)
+
+    test.case("a second entry joins the section that is already there")
+    let d5 = clogdoc.add_entry(d4, ClogAdded, "another new thing")!
+    match clogdoc.unreleased(d5)
+        None    => test.assert(false)
+        Some(u) =>
+            test.assert(list.len(u.sections) == 2)
+            match clogdoc.section_of(u, ClogAdded)
+                None    => test.assert(false)
+                Some(s) => test.assert(list.len(s.entries) == 2)
+
+    test.case("and an entry that carries no text is refused rather than written as a bare bullet")
+    match clogdoc.add_entry(d3, ClogFixed, "   ")
+        Ok(_)                   => test.assert(false)
+        Err(ClogEmptyEntryText) => test.assert(true)
+        Err(_)                  => test.assert(false)
+
+@test
+fn test_set_link_replaces_one_definition_and_appends_the_next() [io]
+    let d = clogdoc.parse(pending())!
+
+    test.case("a label the file already carries is rewritten where it is")
+    let d2 = clogdoc.set_link(d, "1.5.0", "https://example.invalid/releases/v1.5.0")
+    match clogdoc.link_of(d2, "1.5.0")
+        None    => test.assert(false)
+        Some(l) => test.assert(l.url == "https://example.invalid/releases/v1.5.0")
+    test.assert(list.len(d2.links) == 2)
+    test.assert(not str.contains(d2.source, "compare/v1.4.0...v1.5.0"))
+    test.assert(str.contains(d2.source, "[Unreleased]: https://example.invalid/compare/v1.5.0...HEAD"))
+
+    test.case("and the label above it did not move")
+    match clogdoc.link_of(d2, "Unreleased")
+        None    => test.assert(false)
+        Some(l) => test.assert(l.url == "https://example.invalid/compare/v1.5.0...HEAD")
+
+    test.case("a label the file has never carried is appended under the others")
+    let d3 = clogdoc.set_link(d2, "2.0.0", "https://example.invalid/compare/v1.5.0...v2.0.0")
+    test.assert(list.len(d3.links) == 3)
+    test.assert(str.ends_with(d3.source, "\n[2.0.0]: https://example.invalid/compare/v1.5.0...v2.0.0\n"))
+
+@test
+fn test_markdown_decides_what_a_heading_is() [io]
+    test.case("`## [9.9.9]` inside a fenced block is text, and the nested bullet is an entry")
+    let d = clogdoc.parse(pending())!
+    test.assert(list.len(d.releases) == 2)
+    test.assert(clogdoc.latest_version(d) == Some(v("1.5.0")))
+    match clogdoc.unreleased(d)
+        None    => test.assert(false)
+        Some(u) =>
+            test.assert(clogdoc.entry_count(u) == 4)
+            test.assert(u.version_text == "Unreleased")
+
+            test.case("and the nested bullet came back as a nested bullet, not as prose")
+            match clogdoc.section_of(u, ClogAdded)
+                None    => test.assert(false)
+                Some(s) =>
+                    test.assert(list.len(s.entries) == 3)
+                    test.assert(s.entries[0].depth == 0)
+                    test.assert(s.entries[2].depth == 1)
+
+    test.case("a setext underline is a heading too, and `Unreleased` over dashes is one")
+    let setext = clogdoc.parse("# Changelog\n\nUnreleased\n----------\n\n### Added\n\n- a thing\n\n[Unreleased]: https://example.invalid/compare/v0.1.0...HEAD\n")!
+    match clogdoc.unreleased(setext)
+        None    => test.assert(false)
+        Some(u) =>
+            test.assert(clogdoc.is_unreleased(u))
+            test.assert(clogdoc.entry_count(u) == 1)
+            test.assert(u.version_text == "Unreleased")
+    test.assert(list.len(setext.releases) == 1)
+
+    test.case("`## Added ##` is the heading `Added`, and so is `### fixed`")
+    let closed = clogdoc.parse("# Changelog\n\n## [Unreleased]\n\n### Added ##\n\n- a thing\n\n### fixed\n\n- another\n")!
+    match clogdoc.unreleased(closed)
+        None    => test.assert(false)
+        Some(u) =>
+            test.assert(list.len(u.sections) == 2)
+            test.assert(u.sections[0].kind == ClogAdded)
+            test.assert(u.sections[1].kind == ClogFixed)
+
+@test
+fn test_a_document_that_nests_past_the_bound_is_refused() [io]
+    test.case("the depth bound is markdown-nv's, and it is named in the refusal")
+    let deep = "# Changelog\n\n" + str.repeat("> ", 80) + "## [1.0.0] - 2026-01-01\n"
+    match clogdoc.parse(deep)
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            test.assert(clogerr.is_parse_error(e))
+            test.assert(clogerr.error_at(e) == 0)
+            test.assert(str.contains(clogerr.render(e, "CHANGELOG.md"), "64"))
+            test.assert(str.contains(clogerr.render(e, "CHANGELOG.md"), "CHANGELOG.md"))
+
+    test.case("and a document inside the bound is read, depth and all")
+    let shallow = "# Changelog\n\n" + str.repeat("> ", 8) + "quoted prose\n\n## [1.0.0] - 2026-01-01\n"
+    match clogdoc.parse(shallow)
+        Ok(ok) => test.assert(list.len(ok.releases) == 1)
+        Err(_) => test.assert(false)
+
+@test
+fn test_an_escaped_entry_cannot_grow_a_section() [io]
+    test.case("the forms that would change the file's structure are the ones escaped")
+    test.assert(clogrender.escape_entry("## why") == "\\## why")
+    test.assert(clogrender.escape_entry("- a thing") == "\\- a thing")
+    test.assert(clogrender.escape_entry("+ a thing") == "\\+ a thing")
+    test.assert(clogrender.escape_entry("* a thing") == "\\* a thing")
+    test.assert(clogrender.escape_entry("1. a thing") == "1\\. a thing")
+
+    test.case("and prose is left alone, markup and all")
+    test.assert(clogrender.escape_entry("a plain entry") == "a plain entry")
+    test.assert(clogrender.escape_entry("`code` and [a link](x) stay markup") ==
+                "`code` and [a link](x) stay markup")
+    test.assert(not clogrender.needs_escape("a plain entry"))
+
+    test.case("THE POINT: a commit description opening with `##` cannot become a heading")
+    let cs = [clogconv.parse_subject("fix: ## not a heading")]
+    let wrote = clogrender.notes_from_commits(cs, clogconv.default_map(), None, None)
+    test.assert(str.starts_with(wrote, "## [Unreleased]\n\n### Fixed\n\n- "))
+    let d = clogdoc.parse("# Changelog\n\n" + wrote)!
+    test.assert(list.len(d.releases) == 1)
+    match clogdoc.unreleased(d)
+        None    => test.assert(false)
+        Some(u) =>
+            test.assert(clogdoc.entry_count(u) == 1)
+            match clogdoc.section_of(u, ClogFixed)
+                None    => test.assert(false)
+                Some(s) => test.assert(str.contains(clogdoc.entry_text(d, s.entries[0]),
+                                                   "## not a heading"))
+
+@test
+fn test_a_definition_that_spells_the_version_is_rewritten_by_it() [io]
+    // Bound rather than written inline: an inline `!`-unwrapped
+    // temporary leaks under 0.20.2's leak checker (measured, and
+    // filed), and a bound one does not.
+    let day = civil.date(2026, 10, 12)!
+    let head = "# Changelog\n\n## [Unreleased]\n\n### Added\n\n- a pending thing\n\n## [1.5.0] - 2026-08-01\n\n### Fixed\n\n- an old thing\n\n"
+
+    test.case("an `[Unreleased]` spelled with a version rather than HEAD is rewritten by it")
+    let with_versions = clogdoc.parse(head + "[Unreleased]: https://example.invalid/compare/v1.4.0...v1.5.0\n")!
+    let cut = clogdoc.promote(with_versions, v("2.0.0"), day)!
+    test.assert(str.contains(cut.source, "## [2.0.0] - 2026-10-12"))
+    match clogdoc.link_of(cut, "2.0.0")
+        None    => test.assert(false)
+        Some(l) => test.assert(l.url == "https://example.invalid/compare/v1.4.0...v2.0.0")
+    test.assert(list.len(cut.links) == 2)
+    test.assert(str.ends_with(cut.source,
+                              "[2.0.0]: https://example.invalid/compare/v1.4.0...v2.0.0\n"))
+
+    test.case("and the `[Unreleased]` line the version was read off is where it was")
+    match clogdoc.link_of(cut, "Unreleased")
+        None    => test.assert(false)
+        Some(l) => test.assert(l.url == "https://example.invalid/compare/v1.4.0...v1.5.0")
+
+    test.case("a definition carrying the BARE version has the bare version rewritten")
+    let bare = clogdoc.parse(head + "[1.5.0]: https://example.invalid/tag/1.5.0\n")!
+    let cut2 = clogdoc.promote(bare, v("2.0.0"), day)!
+    test.assert(str.ends_with(cut2.source, "[2.0.0]: https://example.invalid/tag/2.0.0\n"))
+    test.assert(list.len(cut2.links) == 2)
+    match clogdoc.link_of(cut2, "1.5.0")
+        None    => test.assert(false)
+        Some(l) => test.assert(l.url == "https://example.invalid/tag/1.5.0")
+
+    test.case("and a definition naming NEITHER version gets no second, wrong one")
+    let neither = clogdoc.parse(head + "[1.5.0]: https://example.invalid/releases/latest\n")!
+    let cut3 = clogdoc.promote(neither, v("2.0.0"), day)!
+    test.assert(list.len(cut3.links) == 1)
+    match clogdoc.link_of(cut3, "2.0.0")
+        None    => test.assert(true)
+        Some(_) => test.assert(false)
+    test.assert(not str.contains(cut3.source, "[2.0.0]:"))
+
+@test
+fn test_a_release_can_land_above_the_newest_when_there_is_no_unreleased_section() [io]
+    // Bound for the reason given in the test above.
+    let day = civil.date(2026, 10, 12)!
+    let cs = [clogconv.parse_subject("feat: a new thing")]
+    let r = clogrender.release_from_commits(cs, clogconv.default_map(),
+                                            Some(v("2.0.0")), Some(day), false)
+
+    test.case("a document that opens on its newest release takes the section above it")
+    let shipped = clogdoc.parse("# Changelog\n\n## [1.5.0] - 2026-08-01\n\n### Fixed\n\n- an old thing\n")!
+    let d2 = clogrender.insert_release(shipped, r)
+    test.assert(list.len(d2.releases) == 2)
+    test.assert(d2.releases[0].version_text == "2.0.0")
+    test.assert(d2.releases[1].version_text == "1.5.0")
+    test.assert(str.contains(d2.source, "## [2.0.0] - 2026-10-12"))
+    test.assert(str.ends_with(d2.source, "## [1.5.0] - 2026-08-01\n\n### Fixed\n\n- an old thing\n"))
+
+    test.case("and no Unreleased section was invented to put it under")
+    match clogdoc.unreleased(d2)
+        None    => test.assert(true)
+        Some(_) => test.assert(false)
+
+    test.case("and a document with no releases at all takes the section at its top")
+    let empty = clogdoc.parse("")!
+    let d3 = clogrender.insert_release(empty, r)
+    test.assert(list.len(d3.releases) == 1)
+    test.assert(d3.releases[0].version_text == "2.0.0")
+    test.assert(str.starts_with(d3.source,
+                                "## [2.0.0] - 2026-10-12\n\n### Added\n\n- a new thing\n"))

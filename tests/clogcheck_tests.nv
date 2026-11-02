@@ -1,8 +1,6 @@
 // clogcheck_tests.nv — the findings, the severities, and the renderer
 // they are compared against.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: changelog-nv.<module>.<fn>`.
 //
 // THE ASSERTION THIS SUITE EXISTS FOR: `check` answers a LIST and never
 // an error. A changelog that does not follow the standard is the

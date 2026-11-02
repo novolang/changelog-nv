@@ -1,7 +1,5 @@
 // clogcheck.nv — a document against the standard, with reasons.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // `check` CANNOT FAIL.  A changelog that does not follow Keep a
 // Changelog is the ANSWER — a list of findings a person acts on — and
 // modelling it as an error would make the ordinary case, a real
@@ -19,8 +17,13 @@
 // THE LIST IS EVERY FINDING AND NOT THE FIRST.  A changelog with six
 // problems should tell a person about six.
 
+use std.list
+use std.str
 use clogdoc
+use mdparse
+use mdtree
 use semver
+use civil
 
 // How serious a finding is.
 //
@@ -74,6 +77,14 @@ pub enum ClogIssue
     // release as the latest — which every consumer does — gets the
     // wrong one.
     ClogVersionOrder(at: Int, version: Str, after: Str)
+    // The version a caller is about to cut is not greater than one the
+    // document already carries.  Must-fix, and NOT `ClogVersionOrder`:
+    // the document's own releases are in order and the remedy is a
+    // different version rather than a move, so a caller that folded the
+    // two together would tell a person to reorder a file that is
+    // already ordered.  This is the registry's MONOTONIC rule asked one
+    // step earlier, where the answer is still cheap to act on.
+    ClogVersionNotNewer(at: Int, cutting: Str, latest: Str)
     // A release's date is earlier than one below it.  Should-fix, and
     // separate from the version order because a project that
     // back-ported a patch legitimately has one.
@@ -93,6 +104,121 @@ pub enum ClogIssue
     // one is the same fact under a name a publish reads.
     ClogEmptyRelease(at: Int, version: Str)
 
+// ── The internals ────────────────────────────────────────────────────
+
+// The node at an index.  `mdtree.node` answers an optional because an
+// index is a number; every index here came out of `mdtree.headings` a
+// line earlier, so the absent case is not reachable and is spelled
+// once rather than at each walk.
+fn node_at(tree: mdtree.MdDoc, index: Int) -> mdtree.MdNode
+    mdtree.node(tree, index)!
+
+// A heading's level, or 0 when the node is not a heading.
+fn heading_level(k: mdtree.MdNodeKind) -> Int
+    match k
+        NodeContainer(TagHeading(level, _)) => level
+        // cov: skip — every node this is handed came out of
+        // `mdtree.headings`, so its kind is a heading's; the arm is what
+        // keeps the match total rather than a case this walk can see.
+        _                                   => 0
+
+// The text of the line a heading starts on, trimmed.
+//
+// Read from the bytes rather than from the tree, because the question —
+// is this heading written as a LINK REFERENCE — is about how it was
+// spelled, and `mdtree.inner_text` answers with the content either way.
+fn heading_line(src: Str, at: Int) -> Str
+    let n = str.len(src)
+    var i = at
+    if i < 0
+        // cov: skip — `at` is a release's own heading offset, taken from
+        // the bytes this same call reads, so the clamp cannot fire.
+        i = 0
+    if i > n
+        // cov: skip — the same offset, and a heading starts inside the
+        // document it was read from.
+        i = n
+    var e = i
+    while e < n and str.byte_at_or(src, e, 0) != '\n'
+        e = e + 1
+    str.trim(str.slice(src, i, e))
+
+// The `###` headings that are not one of the six kinds.
+//
+// From the markdown walk rather than from the parsed document, because
+// `clogdoc.parse` drops such a section entirely — that is the design,
+// and this is the finding that says so.  The walk reads the bytes with
+// `mdparse.commonmark_options()`, which is what `clogdoc.parse` reads
+// with; a caller that passed its own options through
+// `clogdoc.parse_with` still gets findings about the same bytes read
+// the standard way.
+fn unknown_kind_headings(d: clogdoc.ClogDoc) -> [ClogIssue]
+    var out: [ClogIssue] = []
+    let tree = mdtree.build_with(d.source, mdparse.commonmark_options())
+    for h in mdtree.headings(tree)
+        let node = node_at(tree, h)
+        if heading_level(node.kind) == 3
+            let text = str.trim(mdtree.inner_text(tree, h))
+            match clogdoc.kind_from_name(text)
+                None    =>
+                    list.push(out, ClogUnknownKind(node.span.start, text))
+                Some(_) =>
+                    ()
+    out
+
+// Whether a needle occurs anywhere in a document other than at the
+// offsets it is the definition's own bracket.
+fn mentioned_elsewhere(src: Str, needle: Str, own: [Int]) -> Bool
+    var out = false
+    var from = 0
+    var going = true
+    while going
+        match str.index_from(src, needle, from)
+            None    =>
+                going = false
+            Some(i) =>
+                from = i + 1
+                var itself = false
+                for o in own
+                    if o == i
+                        itself = true
+                if not itself
+                    out = true
+                    going = false
+                if from >= str.len(src)
+                    // cov: skip — the needle is a bracketed label, at
+                    // least two bytes, so a match always leaves the scan
+                    // position before the end of the document.
+                    going = false
+    out
+
+// Whether anything refers to a label: a release heading, which is the
+// reference a changelog uses, or a mention anywhere else in the file —
+// an entry citing an issue by its reference is a use too, and reporting
+// it as unused would be a finding about a file that is right.
+fn link_used(d: clogdoc.ClogDoc, label: Str, own: [Int]) -> Bool
+    let wanted = str.lower(str.trim(label))
+    for r in d.releases
+        if str.lower(str.trim(r.version_text)) == wanted
+            return true
+    mentioned_elsewhere(d.source, "[" + label + "]", own)
+
+// The definitions nothing refers to.
+fn unused_links(d: clogdoc.ClogDoc) -> [ClogIssue]
+    var out: [ClogIssue] = []
+    let p = mdparse.parser_with(d.source, mdparse.commonmark_options())
+    let defs = mdparse.reference_definitions(p)
+    var own: [Int] = []
+    for r in defs
+        list.push(own, r.start - 1)
+    for r in defs
+        let label = str.slice(d.source, r.start, r.end)
+        if not link_used(d, label, own)
+            list.push(out, ClogUnusedLink(r.start - 1, label))
+    out
+
+// ── The findings ─────────────────────────────────────────────────────
+
 // Every finding about a document.
 //
 // Cannot fail; see the module header.
@@ -108,7 +234,73 @@ pub enum ClogIssue
 //         Ok(d)  => println("${list.len(clogcheck.check(d))}")
 // ```
 pub fn check(d: clogdoc.ClogDoc) -> [ClogIssue] []
-    todo("changelog-nv.clogcheck.check")
+    var out: [ClogIssue] = []
+    if str.len(clogdoc.title(d)) == 0
+        list.push(out, ClogNoTitle(0))
+    match clogdoc.unreleased(d)
+        None    =>
+            list.push(out, ClogNoUnreleased(0))
+        Some(_) =>
+            ()
+    for i in unknown_kind_headings(d)
+        list.push(out, i)
+    for i in unused_links(d)
+        list.push(out, i)
+    // The order rules need the release above this one, so they are here
+    // rather than in `check_release`; everything else about a release is
+    // the same rule for the Unreleased section as for a shipped one.
+    var seen: [Str] = []
+    var prev_version: ?semver.Version = None
+    var prev_text = ""
+    var prev_date: ?civil.CivilDate = None
+    // Where the release that date came from is, and the version it
+    // wrote.  Carried beside the date rather than beside `prev_text`,
+    // because a release with no date on its heading does not move the
+    // date along, so the three would otherwise name three releases.
+    var prev_date_at = 0
+    var prev_date_text = ""
+    for r in d.releases
+        match r.version
+            Some(v) =>
+                match prev_version
+                    Some(p) =>
+                        if semver.compare(p, v) < 0
+                            list.push(out, ClogVersionOrder(r.heading_start, r.version_text, prev_text))
+                    None    =>
+                        ()
+                for s in seen
+                    if s == r.version_text
+                        list.push(out, ClogDuplicateVersion(r.heading_start, r.version_text))
+                list.push(seen, r.version_text)
+                match r.date
+                    Some(when) =>
+                        match prev_date
+                            Some(above) =>
+                                // THE EARLIER DATE IS THE FINDING'S OWN, and
+                                // it belongs to the release ABOVE: a release
+                                // dated before one below it is the fault the
+                                // standard's newest-first rule names, and the
+                                // message quotes that release's version.
+                                // Naming the release below would be the same
+                                // pair read backwards, and on a document
+                                // already in the standard's order it would
+                                // flag every release below the first.
+                                if civil.compare_date(above, when) < 0
+                                    list.push(out, ClogDateOrder(prev_date_at, prev_date_text))
+                            None        =>
+                                ()
+                        prev_date = Some(when)
+                        prev_date_at = r.heading_start
+                        prev_date_text = r.version_text
+                    None       =>
+                        ()
+                prev_version = Some(v)
+                prev_text = r.version_text
+            None    =>
+                ()
+        for i in check_release(d, r)
+            list.push(out, i)
+    out
 
 // Every finding about one release.
 //
@@ -116,7 +308,51 @@ pub fn check(d: clogdoc.ClogDoc) -> [ClogIssue] []
 // the Unreleased section checkable before it is promoted, and is the
 // whole argument for it being the same type as a release.
 pub fn check_release(d: clogdoc.ClogDoc, r: clogdoc.ClogRelease) -> [ClogIssue] []
-    todo("changelog-nv.clogcheck.check_release")
+    var out: [ClogIssue] = []
+    match r.version
+        None    =>
+            if not clogdoc.is_unreleased(r)
+                list.push(out, ClogBadVersion(r.heading_start, r.version_text))
+        Some(_) =>
+            match r.date
+                None    =>
+                    if str.len(str.trim(r.date_text)) == 0
+                        list.push(out, ClogNoDate(r.heading_start, r.version_text))
+                    else
+                        list.push(out, ClogBadDate(r.heading_start, r.date_text))
+                Some(_) =>
+                    ()
+    if str.len(r.version_text) > 0
+        if str.contains(heading_line(d.source, r.heading_start), "[" + r.version_text + "]")
+            match clogdoc.link_of(d, r.version_text)
+                None    =>
+                    list.push(out, ClogDanglingLink(r.heading_start, r.version_text))
+                Some(_) =>
+                    ()
+    var order = -1
+    var seen: [Str] = []
+    for s in r.sections
+        let name = clogdoc.kind_name(s.kind)
+        if list.len(s.entries) == 0
+            list.push(out, ClogEmptySection(s.at, name))
+        if clogdoc.kind_order(s.kind) < order
+            list.push(out, ClogSectionOrder(s.at, name))
+        order = clogdoc.kind_order(s.kind)
+        for t in seen
+            if t == name
+                list.push(out, ClogDuplicateKind(s.at, name))
+        list.push(seen, name)
+    match r.version
+        Some(_) =>
+            if list.len(r.sections) == 0
+                list.push(out, ClogEmptyRelease(r.heading_start, r.version_text))
+        None    =>
+            ()
+    for s in r.sections
+        for e in s.entries
+            if str.len(str.trim(clogdoc.entry_text(d, e))) == 0
+                list.push(out, ClogEmptyEntry(e.start))
+    out
 
 // Every must-fix finding about a document.
 //
@@ -124,26 +360,98 @@ pub fn check_release(d: clogdoc.ClogDoc, r: clogdoc.ClogRelease) -> [ClogIssue] 
 // non-empty could not be turned on for an existing project; one that
 // refuses on this can.
 pub fn must_fix(d: clogdoc.ClogDoc) -> [ClogIssue] []
-    todo("changelog-nv.clogcheck.must_fix")
+    var out: [ClogIssue] = []
+    for i in check(d)
+        if severity_of(i) == ClogMustFix
+            list.push(out, i)
+    out
 
 // Whether a document has no must-fix findings.
 pub fn is_conforming(d: clogdoc.ClogDoc) -> Bool []
-    todo("changelog-nv.clogcheck.is_conforming")
+    list.len(must_fix(d)) == 0
 
 // How serious a finding is.
 pub fn severity_of(i: ClogIssue) -> ClogSeverity []
-    todo("changelog-nv.clogcheck.severity_of")
+    match i
+        ClogNoTitle(_)               => ClogShouldFix
+        ClogNoUnreleased(_)          => ClogShouldFix
+        ClogUnknownKind(_, _)        => ClogMustFix
+        ClogEmptySection(_, _)       => ClogShouldFix
+        ClogDuplicateKind(_, _)      => ClogMustFix
+        ClogSectionOrder(_, _)       => ClogShouldFix
+        ClogNoDate(_, _)             => ClogMustFix
+        ClogBadDate(_, _)            => ClogMustFix
+        ClogBadVersion(_, _)         => ClogMustFix
+        ClogDuplicateVersion(_, _)   => ClogMustFix
+        ClogVersionOrder(_, _, _)    => ClogMustFix
+        ClogVersionNotNewer(_, _, _) => ClogMustFix
+        ClogDateOrder(_, _)          => ClogShouldFix
+        ClogDanglingLink(_, _)       => ClogShouldFix
+        ClogUnusedLink(_, _)         => ClogShouldFix
+        ClogEmptyEntry(_)            => ClogShouldFix
+        ClogEmptyRelease(_, _)       => ClogMustFix
 
 // A one-line message for a finding.
 //
 // The sentence names the rule and what to do, not the parser's state:
 // "a release heading carries a date — write `## [1.2.3] - 2026-09-11`".
 pub fn issue_message(i: ClogIssue) -> Str []
-    todo("changelog-nv.clogcheck.issue_message")
+    match i
+        ClogNoTitle(_)                          =>
+            "a changelog opens with a title — write `# Changelog`"
+        ClogNoUnreleased(_)                     =>
+            "a changelog keeps an `## [Unreleased]` section for changes not yet released"
+        ClogUnknownKind(_, heading)             =>
+            "`### ${heading}` is not one of the six kinds — write Added, Changed, Deprecated, Removed, Fixed or Security"
+        ClogEmptySection(_, kind)               =>
+            "the `${kind}` section has no entries — write one, or remove the heading"
+        ClogDuplicateKind(_, kind)              =>
+            "`${kind}` appears twice in one release — a consumer reading it gets one of the two"
+        ClogSectionOrder(_, kind)               =>
+            "`${kind}` is out of the standard's order — Added, Changed, Deprecated, Removed, Fixed, Security"
+        ClogNoDate(_, version)                  =>
+            "a release heading carries a date — write `## [${version}] - YYYY-MM-DD`"
+        ClogBadDate(_, text)                    =>
+            "`${text}` is not an ISO 8601 calendar date — write `YYYY-MM-DD`"
+        ClogBadVersion(_, text)                 =>
+            "`${text}` is neither a semantic version nor `Unreleased` — write `MAJOR.MINOR.PATCH`"
+        ClogDuplicateVersion(_, version)        =>
+            "version ${version} appears twice — a consumer asking for it gets one of the two"
+        ClogVersionOrder(_, version, after)     =>
+            "release ${version} is listed after ${after} — a document lists its releases newest first"
+        ClogVersionNotNewer(_, cutting, latest) =>
+            "version ${cutting} is not greater than ${latest}, which the document already carries"
+        ClogDateOrder(_, version)               =>
+            "release ${version} is dated before a release below it — releases are dated newest first"
+        ClogDanglingLink(_, label)              =>
+            "`[${label}]` is a link reference with no definition — add `[${label}]: <url>` at the foot of the file"
+        ClogUnusedLink(_, label)                =>
+            "`[${label}]` is defined and nothing refers to it"
+        ClogEmptyEntry(_)                       =>
+            "an entry has no text — write what changed, or remove the bullet"
+        ClogEmptyRelease(_, version)            =>
+            "release ${version} carries no notes — a version a reader cannot decide about"
 
 // The byte offset a finding refers to.
 pub fn issue_at(i: ClogIssue) -> Int []
-    todo("changelog-nv.clogcheck.issue_at")
+    match i
+        ClogNoTitle(at)               => at
+        ClogNoUnreleased(at)          => at
+        ClogUnknownKind(at, _)        => at
+        ClogEmptySection(at, _)       => at
+        ClogDuplicateKind(at, _)      => at
+        ClogSectionOrder(at, _)       => at
+        ClogNoDate(at, _)             => at
+        ClogBadDate(at, _)            => at
+        ClogBadVersion(at, _)         => at
+        ClogDuplicateVersion(at, _)   => at
+        ClogVersionOrder(at, _, _)    => at
+        ClogVersionNotNewer(at, _, _) => at
+        ClogDateOrder(at, _)          => at
+        ClogDanglingLink(at, _)       => at
+        ClogUnusedLink(at, _)         => at
+        ClogEmptyEntry(at)            => at
+        ClogEmptyRelease(at, _)       => at
 
 // The 1-based line and column of a finding, against a document.
 //
@@ -151,14 +459,15 @@ pub fn issue_at(i: ClogIssue) -> Int []
 // the document, and a caller counting findings does not want to pay for
 // one per finding.
 pub fn issue_position(d: clogdoc.ClogDoc, i: ClogIssue) -> (Int, Int) []
-    todo("changelog-nv.clogcheck.issue_position")
+    clogdoc.position_of(d, issue_at(i))
 
 // `<file>:<line>:<col>: <message>`, the form an editor's error list
 // parses.
 //
 // `file` is the caller's — this package never opened anything.
 pub fn render_issue(d: clogdoc.ClogDoc, i: ClogIssue, file: Str) -> Str []
-    todo("changelog-nv.clogcheck.render_issue")
+    let p = issue_position(d, i)
+    "${file}:${p.0}:${p.1}: ${issue_message(i)}"
 
 // ── The publish gate ─────────────────────────────────────────────────
 
@@ -179,8 +488,25 @@ pub fn render_issue(d: clogdoc.ClogDoc, i: ClogIssue, file: Str) -> Str []
 // Answers the findings, so the refusal names what to fix rather than
 // saying no.
 pub fn check_for_publish(d: clogdoc.ClogDoc, cutting: semver.Version) -> [ClogIssue] []
-    todo("changelog-nv.clogcheck.check_for_publish")
+    var out: [ClogIssue] = []
+    var cut_at = 0
+    match clogdoc.unreleased(d)
+        None    =>
+            list.push(out, ClogNoUnreleased(0))
+        Some(u) =>
+            cut_at = u.heading_start
+            if clogdoc.is_empty(u)
+                list.push(out, ClogEmptyRelease(u.heading_start, "Unreleased"))
+    match clogdoc.latest_version(d)
+        Some(newest) =>
+            if semver.compare(newest, cutting) >= 0
+                list.push(out, ClogVersionNotNewer(cut_at, cutting.text(), newest.text()))
+        None         =>
+            ()
+    for i in must_fix(d)
+        list.push(out, i)
+    out
 
 // Whether a document is ready for a version to be cut from it.
 pub fn ready_to_publish(d: clogdoc.ClogDoc, cutting: semver.Version) -> Bool []
-    todo("changelog-nv.clogcheck.ready_to_publish")
+    list.len(check_for_publish(d, cutting)) == 0

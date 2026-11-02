@@ -1,17 +1,5 @@
 // clogdoc_tests.nv — the publish, and the type that makes it one call.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: changelog-nv.<module>.<fn>`.
-// That is the expected result until the bodies land.
-//
-// THE ASSERTION THIS SUITE EXISTS FOR: `promote` turns the Unreleased
-// section into a dated release and leaves every other byte of the file
-// alone. Everything else here is a consequence of Unreleased being a
-// release with no version.
-//
-// THE VECTORS are `keep-a-changelog`'s own `spec/` fixtures, plus this
-// repository's `docs/releases.md` shape, which is the same discipline
-// in a different file.
 
 use std.test
 use std.list

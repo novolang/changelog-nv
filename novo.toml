@@ -1,15 +1,17 @@
 [package]
 name        = "changelog-nv"
-version     = "0.0.3"
-description = "Keep a Changelog 1.1 and Conventional Commits together: a CHANGELOG.md parsed into releases with semver versions, calendar dates and the six change kinds; a commit subject parsed into type, scope, breaking flag and description; the next version derived from a range of commits under the pre-1.0 rule; a release section rendered into a caller's buffer; and a document checked against the standard with reasons.  Unreleased is a release with no version, which is what makes promoting one a two-field change.  Interface only — every body is a todo()."
+version     = "0.1.0"
+description = "Keep a Changelog 1.1 and Conventional Commits together: a CHANGELOG.md parsed into releases with semver versions, calendar dates and the six change kinds; a commit subject parsed into type, scope, breaking flag and description; the next version derived from a range of commits under the pre-1.0 rule; a release section rendered into a caller's buffer; and a document checked against the standard with reasons.  Unreleased is a release with no version, which is what makes promoting one a two-field change."
 license     = "Apache-2.0"
 
-# An INTERFACE release: every `pub fn` body is a `todo()`, so the
-# signatures and the effect rows are published and nothing is
-# implemented.  `novo pkg publish` recognises the shape and requires
-# both the draft stability and the 0.0.x version; the first
-# implementation is the 0.1.0 published over it.
-stability   = "draft"
+# Every body under `src/` is written.  `experimental` rather than
+# `stable`: the six modules, the six kinds and the three edits are
+# settled, and what is not is the shape of the findings a real project
+# turns up — `clogcheck` answers every rule of the standard this package
+# knows, and a file from outside this repository is what keeps finding
+# rules it does not.  `lsm-nv` and `decimal-nv` sit here for the same
+# reason.
+stability   = "experimental"
 
 # `core`.  A changelog is a string the caller already holds and a
 # commit subject is another one; parsing either is arithmetic over
@@ -29,7 +31,7 @@ category    = "tooling"
 tags        = ["changelog", "keep-a-changelog", "conventional-commits", "semver", "release", "git-cliff", "sans-io"]
 repository  = "https://github.com/novolang/changelog-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.8.9"
+novo        = ">= 0.20.2"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.

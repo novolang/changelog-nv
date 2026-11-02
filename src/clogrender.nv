@@ -1,15 +1,15 @@
 // clogrender.nv — the standard shape, into the caller's buffer.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THREE SHAPES, AND THEY ARE THE PROJECT'S OWN CONVENTION.
 //
 //     *_into(out: Bytes, off: Int, …) -> Bytes   the caller's buffer
 //     *(…) -> Str                                the string
 //     *_to<W: Write[e]>(w, …) -> ?IoError [e]    the caller's sink
 //
-// `_into` is the primitive and the other two are written over it, so a
-// tool rendering a hundred releases into one page allocates once.
+// `release_into` and `document_into` are the primitives — a caller sizes
+// one buffer with `*_len` and copies each section in — and their string
+// forms are written over them, so a tool rendering a hundred releases
+// into one page pays one copy per release rather than one join.
 //
 // WHAT "THE STANDARD SHAPE" IS, exactly, because a renderer that
 // approximated it would produce documents that do not round-trip
@@ -36,10 +36,177 @@
 // property that says the renderer and the parser agree about the
 // format.
 
+use std.bytes
+use std.list
+use std.str
 use clogdoc
+use clogdoc.{ ClogEntry, ClogRelease, ClogSection }
 use clogconv
 use semver
 use civil
+use iso8601
+
+// ── The internals ────────────────────────────────────────────────────
+
+// `text` copied into `out` at `off`, and the buffer back.
+//
+// THE COPY IS WHERE THE BYTES GO.  A `Bytes` parameter is not writable
+// through — the compiler wants a `var` binding on the destination and
+// every `*_into` call in this project's own tests passes a `let` — so
+// each `*_into` here clones the caller's buffer, copies into the clone
+// and answers that.  The clone keeps the buffer's length, zeros and
+// all, so a caller that sized it with `*_len` has the rendered bytes in
+// the front of the answer and the tail exactly as it built it.
+fn write_at(out: Bytes, off: Int, text: Str) -> Bytes
+    var buf = bytes.clone(out)
+    bytes.copy_into(buf, off, bytes.from_str(text), 0, str.len(text))
+    buf
+
+// The version text a heading writes.
+//
+// The text the document wrote, not the parsed version re-rendered: a
+// heading whose version does not parse — `## [1.2.x]` — is written back
+// as its author had it rather than becoming `Unreleased`, because a
+// renderer that turned a release into the pending section would be
+// losing a release.  The parsed version is the fallback for a release
+// built in memory with no text on it.
+fn rendered_version_text(r: ClogRelease) -> Str
+    if str.len(r.version_text) > 0
+        return r.version_text
+    match r.version
+        Some(seen) =>
+            return seen.text()
+        None       =>
+            ()
+    "Unreleased"
+
+// The date a heading writes: the date in ISO 8601 when it parsed, and
+// the author's own text when it did not, for the same reason.
+fn rendered_date_text(r: ClogRelease) -> Str
+    var out = r.date_text
+    match r.date
+        Some(day) =>
+            out = iso8601.format_date(day)
+        None      =>
+            ()
+    out
+
+// One release's heading.
+fn release_heading(r: ClogRelease) -> Str
+    var out = "## [${rendered_version_text(r)}]"
+    let stamp = rendered_date_text(r)
+    if str.len(stamp) > 0
+        out = out + " - " + stamp
+    if r.yanked
+        out = out + " [YANKED]"
+    out
+
+// How many bytes that heading is, counted rather than built.
+//
+// `iso8601.format_date` is exactly `YYYY-MM-DD`, which is the ten bytes
+// this counts for a parsed date, so the count and `release_heading`
+// agree byte for byte — `release_len` is only useful if it does.
+//
+// The `[YANKED]` marker is NINE bytes: the space in front of it and the
+// eight inside the brackets.  A supplementary suite rendering a yanked
+// release found the eight, and the buffer the caller sized came up one
+// short of the bytes the same function wrote.
+fn heading_size(r: ClogRelease) -> Int
+    var n = 5 + str.len(rendered_version_text(r))
+    match r.date
+        Some(_) =>
+            n = n + 13
+        None    =>
+            let raw = r.date_text
+            if str.len(raw) > 0
+                n = n + 3 + str.len(raw)
+    if r.yanked
+        n = n + 9
+    n
+
+// Two spaces per level of nesting, which is what the document had.
+fn indent_of(depth: Int) -> Str
+    str.repeat("  ", depth)
+
+// One release's section.
+fn section_text(d: clogdoc.ClogDoc, s: ClogSection) -> Str
+    var out = "### ${clogdoc.kind_name(s.kind)}\n\n"
+    for e in s.entries
+        out = out + indent_of(e.depth) + "- " + clogdoc.entry_text(d, e) + "\n"
+    out + "\n"
+
+// How many bytes that section is, counted rather than built.
+fn section_size(d: clogdoc.ClogDoc, s: ClogSection) -> Int
+    var n = 4 + str.len(clogdoc.kind_name(s.kind)) + 2
+    for e in s.entries
+        n = n + 2 * e.depth + 2 + str.len(clogdoc.entry_text(d, e)) + 1
+    n + 1
+
+// The sections of a release in the standard's own order, whatever order
+// the document had them in.
+//
+// A REORDER, and the only one in this package.  It is safe because it
+// happens where a section is being WRITTEN: a reader sorting a file
+// they already have would be rewriting somebody's document, which
+// `parse` and `promote` never do.
+fn ordered_sections(r: ClogRelease) -> [ClogSection]
+    var out: [ClogSection] = []
+    for k in clogdoc.kinds()
+        for s in r.sections
+            if s.kind == k
+                list.push(out, s)
+    out
+
+// A release's own paragraph, between its heading and its first section.
+fn release_preamble_text(d: clogdoc.ClogDoc, r: ClogRelease) -> Str
+    str.trim(str.slice(d.source, r.preamble_start, r.preamble_end))
+
+// One release's section of a document, as the standard writes it: the
+// heading, the paragraph if the release has one, then the sections in
+// the standard's order, each with a blank line after it.
+fn release_text(d: clogdoc.ClogDoc, r: ClogRelease) -> Str
+    var out = release_heading(r) + "\n\n"
+    let pre = release_preamble_text(d, r)
+    if str.len(pre) > 0
+        out = out + pre + "\n\n"
+    for s in ordered_sections(r)
+        out = out + section_text(d, s)
+    out
+
+// Where a new release section goes: at the end of the Unreleased
+// section when the document has one, and above the newest release when
+// it does not.
+fn insertion_at(d: clogdoc.ClogDoc) -> Int
+    match clogdoc.unreleased(d)
+        Some(u) => u.section_end
+        None    => first_release_at(d)
+
+// The offset of the newest release's heading, or the end of a document
+// that has no releases.
+fn first_release_at(d: clogdoc.ClogDoc) -> Int
+    for r in d.releases
+        return r.heading_start
+    str.len(d.source)
+
+// `src` with `text` spliced in at `at`.
+fn local_splice(src: Str, at: Int, text: Str) -> Str
+    var cut = at
+    if cut < 0
+        // cov: skip — `at` is the document's own insertion point, a
+        // release heading's offset or the document's length.
+        cut = 0
+    if cut > str.len(src)
+        // cov: skip — the same offset, and it is inside the document.
+        cut = str.len(src)
+    str.slice(src, 0, cut) + text + str.slice(src, cut, str.len(src))
+
+// A document with no bytes in it, so a release built from commits has
+// something to be rendered against.  `parse` accepts the empty string —
+// markdown has no syntax errors, and no document is a document.
+fn blank_doc() -> clogdoc.ClogDoc
+    clogdoc.parse("")!
+
+// ── The three shapes ─────────────────────────────────────────────────
 
 // One release section, into a buffer the caller sized.
 //
@@ -50,7 +217,7 @@ use civil
 // no date, which is the same code path as a released one because it is
 // the same type — see `clogdoc`'s header.
 pub fn release_into(out: Bytes, off: Int, d: clogdoc.ClogDoc, r: clogdoc.ClogRelease) -> Bytes []
-    todo("changelog-nv.clogrender.release_into")
+    write_at(out, off, release_text(d, r))
 
 // One release section, as a string.
 //
@@ -67,18 +234,29 @@ pub fn release_into(out: Bytes, off: Int, d: clogdoc.ClogDoc, r: clogdoc.ClogRel
 //                 Some(r) => println(clogrender.release(d, r))
 // ```
 pub fn release(d: clogdoc.ClogDoc, r: clogdoc.ClogRelease) -> Str []
-    todo("changelog-nv.clogrender.release")
+    bytes.to_str(release_into(bytes.zeros(release_len(d, r)), 0, d, r))
 
 // How many bytes one release section renders to.
 //
 // Answered by walking rather than by rendering, so sizing a buffer
 // costs no allocation.
 pub fn release_len(d: clogdoc.ClogDoc, r: clogdoc.ClogRelease) -> Int []
-    todo("changelog-nv.clogrender.release_len")
+    var n = heading_size(r) + 2
+    let pre = release_preamble_text(d, r)
+    if str.len(pre) > 0
+        n = n + str.len(pre) + 2
+    // The walk takes the sections in the standard's order, the way
+    // `release_text` writes them, rather than in the order the document
+    // had them.
+    for k in clogdoc.kinds()
+        for s in r.sections
+            if s.kind == k
+                n = n + section_size(d, s)
+    n
 
 // A whole document, into a buffer.
 pub fn document_into(out: Bytes, off: Int, d: clogdoc.ClogDoc) -> Bytes []
-    todo("changelog-nv.clogrender.document_into")
+    write_at(out, off, document_text(d))
 
 // A whole document, as a string.
 //
@@ -88,11 +266,42 @@ pub fn document_into(out: Bytes, off: Int, d: clogdoc.ClogDoc) -> Bytes []
 // `parse(document(parse(text)))` equals `parse(text)` for every
 // document `parse` accepts.
 pub fn document(d: clogdoc.ClogDoc) -> Str []
-    todo("changelog-nv.clogrender.document")
+    bytes.to_str(document_into(bytes.zeros(document_len(d)), 0, d))
 
 // How many bytes a whole document renders to.
 pub fn document_len(d: clogdoc.ClogDoc) -> Int []
-    todo("changelog-nv.clogrender.document_len")
+    var n = 0
+    let t = clogdoc.title(d)
+    if str.len(t) > 0
+        n = n + 2 + str.len(t) + 2
+    let pre = clogdoc.preamble(d)
+    if str.len(pre) > 0
+        n = n + str.len(pre) + 2
+    for r in d.releases
+        n = n + release_len(d, r)
+    for l in d.links
+        // `[`, the label, `]: `, the URL, and the newline.
+        n = n + 1 + str.len(l.label) + 3 + str.len(l.url) + 1
+    n
+
+// The whole document as the standard writes it.
+//
+// Every release already ends with the blank line that separates it from
+// the next, and the link definitions follow the last of them, so the
+// blocks are concatenated and no separator is inserted anywhere.
+fn document_text(d: clogdoc.ClogDoc) -> Str
+    var out = ""
+    let t = clogdoc.title(d)
+    if str.len(t) > 0
+        out = out + "# ${t}\n\n"
+    let pre = clogdoc.preamble(d)
+    if str.len(pre) > 0
+        out = out + pre + "\n\n"
+    for r in d.releases
+        out = out + release_text(d, r)
+    for l in d.links
+        out = out + "[${l.label}]: ${l.url}\n"
+    out
 
 // Write a document to a sink, and be charged exactly what the sink
 // costs.
@@ -105,7 +314,9 @@ pub fn document_len(d: clogdoc.ClogDoc) -> Int []
 // (SPEC § 5.6, `docs/publishing.md` § How a `core` package takes a
 // stream from its host).
 pub fn document_to<W: Write[e]>(w: W, d: clogdoc.ClogDoc) -> ?IoError [e]
-    todo("changelog-nv.clogrender.document_to")
+    // `write_all` and not `write`: a transport may accept a short write,
+    // and half a changelog is a file a tool would go on to parse.
+    w.write_all(bytes.from_str(document(d)))
 
 // One release heading, alone.
 //
@@ -114,20 +325,37 @@ pub fn document_to<W: Write[e]>(w: W, d: clogdoc.ClogDoc) -> ?IoError [e]
 // splicing one line into a file it is otherwise leaving alone wants
 // exactly this and nothing around it.
 pub fn heading(v: ?semver.Version, when: ?civil.CivilDate, yanked: Bool) -> Str []
-    todo("changelog-nv.clogrender.heading")
+    var text = "Unreleased"
+    var stamp = ""
+    match v
+        Some(seen) =>
+            text = seen.text()
+        None       =>
+            ()
+    match when
+        Some(day) =>
+            stamp = iso8601.format_date(day)
+        None      =>
+            ()
+    var out = "## [${text}]"
+    if str.len(stamp) > 0
+        out = out + " - " + stamp
+    if yanked
+        out = out + " [YANKED]"
+    out
 
 // One heading, into a buffer.
 pub fn heading_into(out: Bytes, off: Int, v: ?semver.Version, when: ?civil.CivilDate,
                     yanked: Bool) -> Bytes []
-    todo("changelog-nv.clogrender.heading_into")
+    write_at(out, off, heading(v, when, yanked))
 
 // One kind's section, alone: the `###` heading and its bullets.
 pub fn section(d: clogdoc.ClogDoc, s: clogdoc.ClogSection) -> Str []
-    todo("changelog-nv.clogrender.section")
+    section_text(d, s)
 
 // One kind's section, into a buffer.
 pub fn section_into(out: Bytes, off: Int, d: clogdoc.ClogDoc, s: clogdoc.ClogSection) -> Bytes []
-    todo("changelog-nv.clogrender.section_into")
+    write_at(out, off, section_text(d, s))
 
 // ── From commits ─────────────────────────────────────────────────────
 
@@ -157,7 +385,40 @@ pub fn section_into(out: Bytes, off: Int, d: clogdoc.ClogDoc, s: clogdoc.ClogSec
 // ```
 pub fn release_from_commits(commits: [clogconv.ClogCommit], m: clogconv.ClogMap, v: ?semver.Version,
                             when: ?civil.CivilDate, yanked: Bool) -> clogdoc.ClogRelease []
-    todo("changelog-nv.clogrender.release_from_commits")
+    var sections: [ClogSection] = []
+    for k in clogdoc.kinds()
+        var entries: [ClogEntry] = []
+        for c in commits
+            match clogconv.kind_of(m, c)
+                Some(seen) =>
+                    if seen == k
+                        // ESCAPED, because this text came from a commit
+                        // message rather than from a person writing a
+                        // changelog: a description beginning `##` would
+                        // be a heading, and the next `parse` of this
+                        // document would find a release that does not
+                        // exist.
+                        list.push(entries, ClogEntry { start: 0, end: 0, depth: 0,
+                                                       text: escape_entry(clogconv.entry_of(c)) })
+                None       =>
+                    ()
+        if list.len(entries) > 0
+            list.push(sections, ClogSection { kind: k, entries: entries, at: 0 })
+    var version_text = "Unreleased"
+    var date_text = ""
+    match v
+        Some(seen) =>
+            version_text = seen.text()
+        None       =>
+            ()
+    match when
+        Some(day) =>
+            date_text = iso8601.format_date(day)
+        None      =>
+            ()
+    ClogRelease { version: v, version_text: version_text, date: when, date_text: date_text,
+                  yanked: yanked, sections: sections, preamble_start: 0, preamble_end: 0,
+                  heading_start: 0, section_end: 0 }
 
 // A release built out of commits, rendered straight to a string.
 //
@@ -167,7 +428,7 @@ pub fn release_from_commits(commits: [clogconv.ClogCommit], m: clogconv.ClogMap,
 // would be building a document.
 pub fn notes_from_commits(commits: [clogconv.ClogCommit], m: clogconv.ClogMap, v: ?semver.Version,
                           when: ?civil.CivilDate) -> Str []
-    todo("changelog-nv.clogrender.notes_from_commits")
+    release(blank_doc(), release_from_commits(commits, m, v, when, false))
 
 // A document with a release built from commits added at the top.
 //
@@ -175,7 +436,15 @@ pub fn notes_from_commits(commits: [clogconv.ClogCommit], m: clogconv.ClogMap, v
 // section goes above the newest release and below the Unreleased one,
 // and everything else in the file is untouched.
 pub fn insert_release(d: clogdoc.ClogDoc, r: clogdoc.ClogRelease) -> clogdoc.ClogDoc []
-    todo("changelog-nv.clogrender.insert_release")
+    let src = d.source
+    let at = insertion_at(d)
+    var lead = ""
+    // A document that does not end in a newline would otherwise grow
+    // its first release onto the end of its last line.
+    if at >= str.len(src) and str.len(src) > 0
+        if str.byte_at_or(src, str.len(src) - 1, 0) != '\n'
+            lead = "\n\n"
+    clogdoc.parse(local_splice(src, at, lead + release(d, r)))!
 
 // ── Escaping ─────────────────────────────────────────────────────────
 
@@ -189,9 +458,45 @@ pub fn insert_release(d: clogdoc.ClogDoc, r: clogdoc.ClogRelease) -> clogdoc.Clo
 // Escapes exactly those, and nothing else: a description containing
 // backticks or a link is markup the author meant.
 pub fn escape_entry(text: Str) -> Str []
-    todo("changelog-nv.clogrender.escape_entry")
+    if str.starts_with(text, "#")
+        return "\\" + text
+    if str.starts_with(text, "-") or str.starts_with(text, "+")
+        return "\\" + text
+    if str.starts_with(text, "*")
+        return "\\" + text
+    if needs_escape(text)
+        // A digit and a dot: the DOT is escaped rather than the digit,
+        // because a backslash before a digit is not an escape in
+        // markdown and would be written out as itself.
+        let dot = str.index(text, ".")
+        match dot
+            Some(i) =>
+                return str.slice(text, 0, i) + "\\" + str.slice(text, i, str.len(text))
+            None    =>
+                // cov: skip — reaching here means `ordered_marker` found
+                // the digit run it was asked about followed by a dot, so
+                // this is the dot it found.
+                ()
+    text
 
 // Whether a string would change a document's structure if written as a
 // bullet.
 pub fn needs_escape(text: Str) -> Bool []
-    todo("changelog-nv.clogrender.needs_escape")
+    if str.starts_with(text, "#")
+        return true
+    if str.starts_with(text, "-") or str.starts_with(text, "+")
+        return true
+    if str.starts_with(text, "*")
+        return true
+    ordered_marker(text)
+
+// Whether a bullet's text opens with a digit and a dot, which is an
+// ordered list item to a markdown reader.
+fn ordered_marker(text: Str) -> Bool
+    var i = 0
+    let n = str.len(text)
+    while i < n and str.byte_at_or(text, i, 0) >= '0' and str.byte_at_or(text, i, 0) <= '9'
+        i = i + 1
+    if i == 0 or i >= n
+        return false
+    str.byte_at_or(text, i, 0) == '.'
