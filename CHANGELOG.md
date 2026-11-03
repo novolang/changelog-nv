@@ -130,6 +130,8 @@ and every module is clean under the linter's checks.
   this package is the call that would: `clogcheck.check_for_publish` is
   the three questions in one, and no publish gate asks it yet.
 
+This release requires novo 0.23.0 or later.
+
 ## 0.0.3 — 2026-09-28
 
 The dependency ranges move to the dependencies' current releases.  A
