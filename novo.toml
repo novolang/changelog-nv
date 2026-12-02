@@ -1,6 +1,6 @@
 [package]
 name        = "changelog-nv"
-version     = "0.1.0"
+version     = "0.1.1"
 description = "Keep a Changelog 1.1 and Conventional Commits together: a CHANGELOG.md parsed into releases with semver versions, calendar dates and the six change kinds; a commit subject parsed into type, scope, breaking flag and description; the next version derived from a range of commits under the pre-1.0 rule; a release section rendered into a caller's buffer; and a document checked against the standard with reasons.  Unreleased is a release with no version, which is what makes promoting one a two-field change."
 license     = "Apache-2.0"
 
@@ -31,7 +31,7 @@ category    = "tooling"
 tags        = ["changelog", "keep-a-changelog", "conventional-commits", "semver", "release", "git-cliff", "sans-io"]
 repository  = "https://github.com/novolang/changelog-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.23.0"
+novo        = ">= 0.26.10"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.

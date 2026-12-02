@@ -5,6 +5,14 @@ All notable changes to changelog-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.1 — 2026-12-02
+
+### Changed
+
+- Internal: the document code calls `int.clamp(at, 0, n)` in place of the private `clamped`, at fourteen sites. The upper bound is always the length of a string, so the answers are those of the private function. No public signature and no answer changed.
+
+This release requires novo 0.26.10 or later.
+
 ## 0.1.0 — 2026-10-12
 
 The **implementation**.  0.0.3 published the signatures with `todo()`

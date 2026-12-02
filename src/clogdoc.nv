@@ -170,21 +170,14 @@ pub struct ClogLink
 
 // ── The internals ────────────────────────────────────────────────────
 
-// An offset brought inside a string, so a slice never runs off either
-// end.  Every range this module slices with came out of the document,
-// and a caller edits the document between a parse and a read.
-fn clamped(at: Int, n: Int) -> Int
-    if at < 0
-        return 0
-    if at > n
-        return n
-    at
-
 // The offset of the newline that ends the line `at` falls on, or the
 // end of the string when that line is the last and unterminated.
 fn line_end(src: Str, at: Int) -> Int
     let n = str.len(src)
-    var i = clamped(at, n)
+    // An offset is brought inside the string so that a slice never runs
+    // off either end: a caller edits the document between a parse and a
+    // read.
+    var i = int.clamp(at, 0, n)
     while i < n
         if str.byte_at_or(src, i, 0) == '\n'
             return i
@@ -223,7 +216,7 @@ fn line_start(stops: [Int], at: Int) -> Int
 // is its own first line.
 fn heading_body(src: Str, start: Int) -> (Int, Int)
     let stop = line_end(src, start)
-    var i = clamped(start, str.len(src))
+    var i = int.clamp(start, 0, str.len(src))
     var hashes = 0
     while i < stop and str.byte_at_or(src, i, 0) == '#'
         hashes = hashes + 1
@@ -344,7 +337,7 @@ fn is_paragraph(k: mdtree.MdNodeKind) -> Bool
 
 // A paragraph's end without the newline that closes its last line.
 fn text_end(src: Str, end: Int) -> Int
-    var out = clamped(end, str.len(src))
+    var out = int.clamp(end, 0, str.len(src))
     if out > 0 and str.byte_at_or(src, out - 1, 0) == '\n'
         out = out - 1
     if out > 0 and str.byte_at_or(src, out - 1, 0) == '\r'
@@ -481,14 +474,14 @@ fn parse_options() -> mdparse.MdOptions
 
 // `src` with `text` spliced in at `at`.
 fn splice(src: Str, at: Int, text: Str) -> Str
-    let cut = clamped(at, str.len(src))
+    let cut = int.clamp(at, 0, str.len(src))
     str.slice(src, 0, cut) + text + str.slice(src, cut, str.len(src))
 
 // `src` with the bytes `[at, stop)` replaced by `text`.
 fn replace_span(src: Str, at: Int, stop: Int, text: Str) -> Str
     let n = str.len(src)
-    let lo = clamped(at, n)
-    let hi = clamped(stop, n)
+    let lo = int.clamp(at, 0, n)
+    let hi = int.clamp(stop, 0, n)
     if hi <= lo
         // cov: skip — the span is one reference definition's own line,
         // whose end is after its start, so the empty span cannot occur.
@@ -770,7 +763,7 @@ pub fn position_of(d: ClogDoc, at: Int) -> (Int, Int) []
     var line = 1
     var col = 1
     var i = 0
-    let stop = clamped(at, str.len(d.source))
+    let stop = int.clamp(at, 0, str.len(d.source))
     while i < stop
         if str.byte_at_or(d.source, i, 0) == '\n'
             line = line + 1
@@ -876,8 +869,8 @@ pub fn is_unreleased(r: ClogRelease) -> Bool []
 pub fn entry_text(d: ClogDoc, e: ClogEntry) -> Str []
     if str.len(e.text) > 0
         return e.text
-    let start = clamped(e.start, str.len(d.source))
-    let stop = clamped(e.end, str.len(d.source))
+    let start = int.clamp(e.start, 0, str.len(d.source))
+    let stop = int.clamp(e.end, 0, str.len(d.source))
     if stop <= start
         return ""
     str.slice(d.source, start, stop)
@@ -910,8 +903,8 @@ pub fn preamble(d: ClogDoc) -> Str []
 // and it is a slice rather than a render, so nothing is reformatted.
 pub fn release_text(d: ClogDoc, r: ClogRelease) -> Str []
     let n = str.len(d.source)
-    let start = clamped(r.heading_start, n)
-    let stop = clamped(r.section_end, n)
+    let start = int.clamp(r.heading_start, 0, n)
+    let stop = int.clamp(r.section_end, 0, n)
     if stop <= start
         return ""
     str.slice(d.source, start, stop)
@@ -1055,8 +1048,8 @@ pub fn promote(d: ClogDoc, v: semver.Version,
     // every byte of the rest of the file is where it was.
     let src = d.source
     let n = str.len(src)
-    let start = clamped(head, n)
-    let stop = clamped(body_end, n)
+    let start = int.clamp(head, 0, n)
+    let stop = int.clamp(body_end, 0, n)
     let kept = str.slice(src, 0, start)
     let body = str.slice(src, after_line(src, start), stop)
     let tail = str.slice(src, stop, n)
